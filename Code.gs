@@ -341,6 +341,7 @@ function createCopy_(sourceDocId) {
 
     ensureCopyEditorShare_(copyId);
     putCachedJson_('owned_' + copyId, { id: copyId, name: copyName, url: copyUrl }, 300);
+    putCachedJson_('synced_v2_' + copyId, { ok: true }, 180);
     addRecent_({
       id: copyId,
       name: copyName,
@@ -419,7 +420,7 @@ function putCachedJson_(key, value, ttlSeconds) {
 
 function invalidateDocCache_(id) {
   try {
-    CacheService.getUserCache().removeAll(['owned_' + id, 'tabs_v3_' + id]);
+    CacheService.getUserCache().removeAll(['owned_' + id, 'tabs_v3_' + id, 'synced_v2_' + id]);
   } catch (ignored) {}
 }
 
@@ -531,12 +532,24 @@ function buildStyleSyncRequest_(copyStyle, masterStyle, tabId) {
   return { updateDocumentStyle: req };
 }
 
+function getMasterStyleMap_() {
+  const key = 'master_styles_v2_' + MASTER_DOC_ID;
+  const cached = getCachedJson_(key);
+  if (cached && (cached.firstStyle || Object.keys(cached.byId || {}).length)) return cached;
+  const masterDoc = fetchDocMetadata_(MASTER_DOC_ID);
+  const master = collectTabStyles_(masterDoc);
+  if (master && (master.firstStyle || Object.keys(master.byId || {}).length)) {
+    putCachedJson_(key, master, 60);
+  }
+  return master;
+}
+
 function syncCopyStylesWithMaster_(copyId, targetTabIds, optCopyDoc) {
   if (!copyId || copyId === MASTER_DOC_ID) return false;
+  if (!optCopyDoc && getCachedJson_('synced_v2_' + copyId)) return false;
   try {
-    const masterDoc = fetchDocMetadata_(MASTER_DOC_ID);
-    const master = collectTabStyles_(masterDoc);
-    if (!master.firstStyle && !Object.keys(master.byId).length) return false;
+    const master = getMasterStyleMap_();
+    if (!master || (!master.firstStyle && !Object.keys(master.byId || {}).length)) return false;
 
     const copyDoc = optCopyDoc || fetchDocMetadata_(copyId);
     const copy = collectTabStyles_(copyDoc);
@@ -558,9 +571,13 @@ function syncCopyStylesWithMaster_(copyId, targetTabIds, optCopyDoc) {
       });
     }
 
-    if (!requests.length) return false;
+    if (!requests.length) {
+      if (syncAll) putCachedJson_('synced_v2_' + copyId, { ok: true }, 180);
+      return false;
+    }
     Docs.Documents.batchUpdate({ requests: requests }, copyId);
     invalidateDocCache_(copyId);
+    putCachedJson_('synced_v2_' + copyId, { ok: true }, 180);
     return true;
   } catch (ignored) {
     // Keep print and load resilient if master sync cannot run.

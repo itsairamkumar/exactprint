@@ -2323,7 +2323,7 @@
     };
     const MAX_CACHED_PREVIEW_FRAMES = 8;
     const MAX_CACHED_EDIT_FRAMES = 1;
-    const MAX_CACHED_PDFS = 12;
+    const MAX_CACHED_PDFS = 24;
     const FRAME_SWITCH_DEBOUNCE_MS = 100;
     const FRAME_LOAD_TIMEOUT_MS = 15000;
     const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
@@ -2474,7 +2474,7 @@
 
     function call(action, args) {
       return new Promise((resolve, reject) => {
-        const timeoutMs = (action === 'exportPdf' || action === 'exportPdfBatch' || action === 'exportHtml' || action === 'createCopy' || action === 'getDocument' || action === 'bootstrap') ? 60000 : 30000;
+        const timeoutMs = (action === 'exportPdf' || action === 'exportPdfBatch' || action === 'exportHtml' || action === 'createCopy' || action === 'getDocument' || action === 'bootstrap') ? 90000 : 30000;
         if (hasAppsScriptHost()) {
           let settled = false;
           const timer = setTimeout(() => {
@@ -3921,13 +3921,14 @@
         };
 
         if (missing.length > 1) {
+          updateFetchMsg();
           const chunks = [];
-          for (let i = 0; i < missing.length; i += 4) {
-            chunks.push(missing.slice(i, i + 4));
+          for (let i = 0; i < missing.length; i += 2) {
+            chunks.push(missing.slice(i, i + 2));
           }
-          try {
-            await fetchBatchWithLimit(chunks, 2, async chunk => {
-              if (state.printJobToken !== token) return;
+          await fetchBatchWithLimit(chunks, 2, async chunk => {
+            if (state.printJobToken !== token) return;
+            try {
               const batchRes = await call('exportPdfBatch', [docId, chunk]);
               if (state.printJobToken !== token) return;
               for (let j = 0; j < batchRes.length; j++) {
@@ -3938,25 +3939,25 @@
               }
               fetchedCount += batchRes.length;
               updateFetchMsg();
-            });
-          } catch (batchErr) {
-            if (!/Unknown API action/i.test(String(batchErr && batchErr.message))) {
-              throw batchErr;
-            }
-            // Fallback for older Code.gs deployments without exportPdfBatch.
-            const stillMissing = missing.filter(id => !resultsByTab.has(id));
-            await fetchBatchWithLimit(stillMissing, 3, async tabId => {
-              const res = await call('exportPdf', [docId, tabId, true]);
+            } catch (chunkErr) {
               if (state.printJobToken !== token) return;
-              const entry = { tabId, title: titleFor(tabId), base64: res.base64 };
-              cachePdfEntry(docId + '::' + tabId, entry);
-              resultsByTab.set(tabId, entry);
-              fetchedCount++;
-              updateFetchMsg();
-            });
-          }
+              // Fallback per-tab for oversized chunks or older deployments without exportPdfBatch.
+              for (let k = 0; k < chunk.length; k++) {
+                const tabId = chunk[k];
+                if (state.printJobToken !== token) return;
+                const res = await call('exportPdf', [docId, tabId, true]);
+                if (state.printJobToken !== token) return;
+                const entry = { tabId, title: titleFor(tabId), base64: res.base64 };
+                cachePdfEntry(docId + '::' + tabId, entry);
+                resultsByTab.set(tabId, entry);
+                fetchedCount++;
+                updateFetchMsg();
+              }
+            }
+          });
         } else {
           const tabId = missing[0];
+          setLivePrintStatus('Fetching exact PDF layout from Google Docs…', true);
           const res = await call('exportPdf', [docId, tabId, false]);
           if (state.printJobToken === token) {
             const entry = { tabId, title: titleFor(tabId), base64: res.base64 };
@@ -4102,7 +4103,7 @@
       let label = '';
 
       if (scope === 'all') {
-        targetTabIds = ['all'];
+        targetTabIds = state.tabs.length > 1 ? state.tabs.map(t => t.id) : ['all'];
         label = 'All Tabs (' + state.tabs.length + ')';
       } else if (scope === 'selected') {
         const picked = overrideIds
@@ -4112,13 +4113,10 @@
           toast('Select at least one tab to print.');
           return;
         }
-        if (state.tabs.length > 1 && picked.length === state.tabs.length) {
-          targetTabIds = ['all'];
-          label = 'All Tabs (' + state.tabs.length + ')';
-        } else {
-          targetTabIds = picked;
-          label = picked.length + ' Selected Tab' + (picked.length === 1 ? '' : 's');
-        }
+        targetTabIds = picked;
+        label = (state.tabs.length > 1 && picked.length === state.tabs.length)
+          ? 'All Tabs (' + state.tabs.length + ')'
+          : picked.length + ' Selected Tab' + (picked.length === 1 ? '' : 's');
       } else {
         const cur = activeTab();
         targetTabIds = [(cur && cur.id) || 'legacy'];
