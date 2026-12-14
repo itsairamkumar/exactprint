@@ -857,6 +857,43 @@
         z-index: 0;
       }
 
+      .pdf-preview-pane {
+        position: absolute;
+        inset: 0;
+        z-index: 2;
+        overflow: auto;
+        background: #f1f5f9;
+        padding: 1rem;
+        display: grid;
+        justify-items: center;
+        align-content: start;
+        gap: 0.875rem;
+      }
+
+      .pdf-preview-pane[hidden] {
+        display: none;
+      }
+
+      .pdf-preview-card {
+        position: relative;
+        background: #fff;
+        border: 1px solid var(--border-subtle);
+        border-radius: 0.375rem;
+        box-shadow: var(--shadow-md);
+        max-inline-size: min(52rem, 100%);
+        overflow: hidden;
+      }
+
+      .pdf-preview-card.landscape {
+        max-inline-size: min(68rem, 100%);
+      }
+
+      .pdf-preview-card img {
+        display: block;
+        inline-size: 100%;
+        block-size: auto;
+      }
+
       /* Skeleton Loader */
       .loader {
         position: absolute;
@@ -1900,6 +1937,9 @@
             </svg>
             <span class="btn-label-hide-xs">Copy / Paste</span>
           </button>
+          <button type="button" class="btn ghost" id="pdfPreviewToggleBtn" aria-pressed="false" title="Use direct PDF page renderer if Google Docs preview is blank" hidden>
+            <span>PDF View</span>
+          </button>
           <button type="button" class="iconbtn compact" id="refreshFrameBtn" aria-label="Reload document view (Alt+Shift+R)" hidden>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
@@ -1998,6 +2038,7 @@
             </div>
 
             <div class="frame-pool" id="framePool"></div>
+            <div class="pdf-preview-pane" id="pdfPreviewPane" hidden></div>
 
             <div class="empty" id="emptyState" style="display:none" hidden>
               <div class="empty-card">
@@ -2375,6 +2416,10 @@
       frameDebounceTimer: null,
       loadToken: 0,
       editDirty: false,
+      userEmail: '',
+      pdfViewMode: false,
+      pdfPreviewToken: 0,
+      pdfPreviewUrls: [],
       printJobToken: 0,
       printBlobUrls: [],
       printPageMeta: [],
@@ -2429,7 +2474,7 @@
 
     function call(action, args) {
       return new Promise((resolve, reject) => {
-        const timeoutMs = (action === 'exportPdf' || action === 'exportPdfBatch' || action === 'exportHtml') ? 60000 : 25000;
+        const timeoutMs = (action === 'exportPdf' || action === 'exportPdfBatch' || action === 'exportHtml' || action === 'createCopy' || action === 'getDocument' || action === 'bootstrap') ? 60000 : 30000;
         if (hasAppsScriptHost()) {
           let settled = false;
           const timer = setTimeout(() => {
@@ -2526,12 +2571,20 @@
       return state.tabs.find(t => t.id === state.activeTabId) || state.tabs[0] || null;
     }
 
+    function isMasterView() {
+      return Boolean(state.id && state.masterDocId && state.id === state.masterDocId);
+    }
+
     function setRecent(items) {
       state.recent = items || [];
       const sel = $('recentSelect');
-      sel.innerHTML = '<option value="">Recent Docs<\/option>' +
-        state.recent.map(d => '<option value="' + esc(d.id) + '">' + esc(d.name) + '<\/option>').join('') +
-        (state.recent.length ? '<option value="__new">＋ New Copy from Master<\/option>' : '');
+      const masterOpt = state.masterDocId
+        ? '<option value="' + esc(state.masterDocId) + '">Master Doc (Read-Only)<' + '/option>'
+        : '';
+      sel.innerHTML = '<option value="">Recent Docs<' + '/option>' +
+        masterOpt +
+        state.recent.map(d => '<option value="' + esc(d.id) + '">' + esc(d.name) + '<' + '/option>').join('') +
+        '<option value="__new">＋ New Copy from Master<' + '/option>';
       sel.disabled = false;
       sel.value = state.id || '';
     }
@@ -2555,12 +2608,16 @@
 
     function updateMetaUI() {
       const hasDoc = Boolean(state.id);
-      $('activeName').textContent = hasDoc ? state.name : 'Workspace unavailable';
-      setVis($('renameIcon'), hasDoc);
-      setVis($('openInDocs'), hasDoc);
+      const isMaster = isMasterView();
+      $('activeName').textContent = hasDoc
+        ? (isMaster ? state.name + ' (Read-Only)' : state.name)
+        : 'Workspace unavailable';
+      setVis($('renameIcon'), hasDoc && !isMaster);
+      setVis($('openInDocs'), hasDoc && !isMaster);
+      setVis($('pdfPreviewToggleBtn'), hasDoc && state.mode === 'preview');
       setVis($('refreshFrameBtn'), hasDoc);
       setVis($('copyPasteOpen'), hasDoc);
-      if (hasDoc && state.url) {
+      if (hasDoc && !isMaster && state.url) {
         $('driveLink').href = state.url;
         setVis($('driveLink'), true);
       } else {
@@ -2733,7 +2790,9 @@
     function updateCanvasHeader() {
       const t = activeTab();
       const idx = t ? state.tabs.findIndex(x => x.id === t.id) : -1;
-      $('canvasTitle').textContent = state.mode === 'edit' ? 'Edit personal copy' : 'Exact layout preview';
+      $('canvasTitle').textContent = isMasterView()
+        ? 'Master layout preview (Read-Only)'
+        : (state.mode === 'edit' ? 'Edit personal copy' : 'Exact layout preview');
       $('canvasSubtitle').textContent = t
         ? t.title + ' · ' + formatTabSetupSummary(t) + (state.mode === 'edit' ? ' · Native Google Docs editor' : '')
         : 'Select a tab to view';
@@ -2755,16 +2814,21 @@
         b.setAttribute('aria-pressed', String(active));
       });
       updateCanvasHeader();
+      setVis($('pdfPreviewToggleBtn'), Boolean(state.id) && state.mode === 'preview');
+      $('pdfPreviewToggleBtn').classList.toggle('active', Boolean(state.pdfViewMode));
+      $('pdfPreviewToggleBtn').setAttribute('aria-pressed', String(Boolean(state.pdfViewMode)));
     }
 
     function buildFrameUrl(docId, tab, mode) {
-      const base = mode === 'edit'
+      const effMode = (docId === state.masterDocId) ? 'preview' : mode;
+      const base = effMode === 'edit'
         ? 'https://docs.google.com/document/d/' + encodeURIComponent(docId) + '/edit'
         : 'https://docs.google.com/document/d/' + encodeURIComponent(docId) + '/preview';
       const query = [];
       if (tab && tab.id && tab.id !== 'legacy') query.push('tab=' + encodeURIComponent(tab.id));
-      if (mode === 'preview') query.push('embedded=true');
+      if (effMode === 'preview') query.push('embedded=true');
       else query.push('rm=minimal');
+      if (state.userEmail) query.push('authuser=' + encodeURIComponent(state.userEmail));
       return base + (query.length ? '?' + query.join('&') : '');
     }
 
@@ -2849,7 +2913,7 @@
         if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
         entry.loaded = true;
         if (state.activeFrameKey === key) setLoader(false);
-        if (timedOut) toast('Document preview took longer than usual; still loading in background.');
+        if (timedOut) toast('Preview took longer than usual. Try clicking “PDF View” if Google Docs preview appears blank.');
       };
 
       entry.timer = setTimeout(() => markDone(true), FRAME_LOAD_TIMEOUT_MS);
@@ -2869,12 +2933,92 @@
       }
     }
 
+    function clearPdfPreviewPane() {
+      state.pdfPreviewToken++;
+      for (const u of state.pdfPreviewUrls) {
+        try { URL.revokeObjectURL(u); } catch (ignored) {}
+      }
+      state.pdfPreviewUrls = [];
+      const pane = $('pdfPreviewPane');
+      pane.hidden = true;
+      pane.replaceChildren();
+    }
+
+    async function showCanvasPdfPreview(docId, tab) {
+      const token = ++state.pdfPreviewToken;
+      for (const u of state.pdfPreviewUrls) {
+        try { URL.revokeObjectURL(u); } catch (ignored) {}
+      }
+      state.pdfPreviewUrls = [];
+      const pane = $('pdfPreviewPane');
+      pane.hidden = false;
+      pane.replaceChildren();
+      setLoader(true, 'Rendering exact PDF preview…');
+      try {
+        const pdfJsLoad = ensurePdfJs();
+        const cacheKey = docId + '::' + tab.id;
+        let entry = state.pdfCache.get(cacheKey);
+        if (!entry) {
+          const res = await call('exportPdf', [docId, tab.id, true]);
+          if (state.pdfPreviewToken !== token || !state.pdfViewMode || state.mode !== 'preview') return;
+          entry = { tabId: tab.id, title: tab.title || 'Tab', base64: res.base64 };
+          cachePdfEntry(cacheKey, entry);
+        }
+        const pdfjsLib = await pdfJsLoad;
+        if (state.pdfPreviewToken !== token || !state.pdfViewMode || state.mode !== 'preview') return;
+        const bytes = await decodeBase64Bytes(entry.base64);
+        const pdfDoc = await loadPdfDocument(pdfjsLib, bytes);
+        if (state.pdfPreviewToken !== token || !state.pdfViewMode || state.mode !== 'preview') return;
+
+        const frag = document.createDocumentFragment();
+        for (let p = 1; p <= pdfDoc.numPages; p++) {
+          if (state.pdfPreviewToken !== token) return;
+          const page = await pdfDoc.getPage(p);
+          const vp1 = page.getViewport({ scale: 1 });
+          const maxSide = Math.max(vp1.width, vp1.height) || 792;
+          const scale = Math.min(2.0, 1800 / maxSide);
+          const vp = page.getViewport({ scale });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.round(vp.width);
+          canvas.height = Math.round(vp.height);
+          const ctx = canvas.getContext('2d', { alpha: false });
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await page.render({ canvasContext: ctx, viewport: vp }).promise;
+          if (state.pdfPreviewToken !== token) return;
+          const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.90));
+          canvas.width = 0;
+          canvas.height = 0;
+          const objUrl = URL.createObjectURL(blob);
+          state.pdfPreviewUrls.push(objUrl);
+
+          const card = document.createElement('div');
+          card.className = 'pdf-preview-card' + (vp1.width > vp1.height ? ' landscape' : '');
+          const img = document.createElement('img');
+          img.src = objUrl;
+          img.alt = (tab.title || 'Page') + ' · ' + p + '/' + pdfDoc.numPages;
+          const badge = document.createElement('span');
+          badge.className = 'live-preview-badge';
+          badge.textContent = 'Page ' + p + '/' + pdfDoc.numPages;
+          card.append(img, badge);
+          frag.appendChild(card);
+        }
+        pane.replaceChildren(frag);
+        setLoader(false);
+      } catch (err) {
+        if (state.pdfPreviewToken !== token) return;
+        setLoader(false);
+        toast(err && err.message ? err.message : 'Could not render PDF preview.');
+      }
+    }
+
     function showFrame(forceReload) {
       clearTimeout(state.frameDebounceTimer);
       const t = activeTab();
       updateTabSelectionOnly();
 
       if (!state.id || !t) {
+        clearPdfPreviewPane();
         setActiveFrameVisibility(null);
         setEmptyState(true);
         setLoader(false);
@@ -2886,6 +3030,14 @@
         setVis($('emptyConfigBtn'), false);
       }
       setEmptyState(false);
+
+      if (state.mode === 'preview' && state.pdfViewMode) {
+        setActiveFrameVisibility(null);
+        if (forceReload) state.pdfCache.delete(state.id + '::' + t.id);
+        showCanvasPdfPreview(state.id, t);
+        return;
+      }
+      clearPdfPreviewPane();
       const docId = state.id;
       const mode = state.mode;
       const key = docId + '::' + mode + '::' + t.id;
@@ -3038,6 +3190,10 @@
 
     /* Modals & Popovers */
     function openRename(defaultName, required) {
+      if (isMasterView()) {
+        toast('Master Doc is read-only. Click “+ New Copy” to create your own editable copy.');
+        return;
+      }
       state.isNew = !!required;
       $('renameInput').value = defaultName || state.name || '';
       $('renameCancel').textContent = required ? 'Keep default' : 'Cancel';
@@ -3088,7 +3244,17 @@
         state.url = copy.url;
         saveVisitorState();
         updateMetaUI();
-        loadDoc(copy.id, null, true);
+        if (copy.activeDoc && copy.activeDoc.tabs && copy.activeDoc.tabs.length) {
+          state.isNew = false;
+          state.editDirty = false;
+          state.docMetaCache.set(copy.id, copy.activeDoc);
+          setActiveMeta(copy.activeDoc);
+          saveDocSnapshot(copy.activeDoc, state.recent);
+          updateModeUI();
+          showFrame(false);
+        } else {
+          loadDoc(copy.id, null, true);
+        }
         openRename(copy.defaultName, true);
       }).catch(e => {
         setLoader(false);
@@ -3106,13 +3272,15 @@
       const d = state.recent.find(x => x.id === id);
       clearDocFrameCache(state.id);
       state.id = id;
-      state.name = (d && d.name) || 'Loading document…';
+      if (id === state.masterDocId) state.mode = 'preview';
+      state.name = (d && d.name) || (id === state.masterDocId ? 'Master Doc' : 'Loading document…');
       state.url = (d && d.url) || '';
       state.activeTabId = null;
       state.tabFilter = '';
       $('tabFilter').value = '';
       saveVisitorState();
       updateMetaUI();
+      updateModeUI();
       loadDoc(id, null, false);
     }
 
@@ -3254,8 +3422,8 @@
     }
 
     function appendPastedToDoc() {
-      if (!state.id) {
-        toast('Select a personal copy first.');
+      if (!state.id || isMasterView()) {
+        toast('Master Doc is read-only. Click “+ New Copy” first to edit.');
         return;
       }
       const text = $('cpText').value;
@@ -3287,8 +3455,8 @@
     }
 
     function runReplace() {
-      if (!state.id) {
-        toast('Select a personal copy first.');
+      if (!state.id || isMasterView()) {
+        toast('Master Doc is read-only. Click “+ New Copy” first to use Find & Replace.');
         return;
       }
       const find = $('findText').value;
@@ -4210,7 +4378,7 @@
         setActiveMeta(snap.doc);
         showFrame(false);
       } else {
-        setLoader(true, 'Preparing your personal copy…');
+        setLoader(true, 'Loading workspace…');
       }
 
       const clientDocId = (visitor && visitor.activeId) || (snap && snap.doc && snap.doc.id) || '';
@@ -4220,6 +4388,7 @@
         : [state.masterDocId, state.openMode, clientDocId, clientRecentIds];
 
       call('bootstrap', bootstrapArgs).then(data => {
+        if (data && data.userEmail) state.userEmail = data.userEmail;
         state.recent = data.recentDocs || [];
         state.isNew = !!data.newCopy;
         setRecent(state.recent);
@@ -4228,9 +4397,11 @@
         if (data.activeDoc) {
           state.docMetaCache.set(data.activeDoc.id, data.activeDoc);
           saveDocSnapshot(data.activeDoc, state.recent);
+          if (data.activeDoc.isMaster) state.mode = 'preview';
           const sameDoc = warmedDocId === data.activeDoc.id;
           const keepTabId = sameDoc ? state.activeTabId : data.activeDoc.activeTabId;
           setActiveMeta(Object.assign({}, data.activeDoc, { activeTabId: keepTabId }));
+          updateModeUI();
           if (!sameDoc || !state.frameCache.size) {
             showFrame(false);
           } else {
@@ -4302,6 +4473,11 @@
     }
 
     function setWorkspaceMode(nextMode) {
+      if (nextMode === 'edit' && isMasterView()) {
+        toast('Master Doc is read-only. Click “+ New Copy” to create an editable copy.');
+        if ($('newCopy')) $('newCopy').focus();
+        return;
+      }
       const prevMode = state.mode;
       state.mode = nextMode;
       if (nextMode === 'edit') {
@@ -4427,6 +4603,14 @@
     $('recentSelect').addEventListener('change', e => switchDocument(e.target.value));
     $('openInDocs').addEventListener('click', openDrive);
     $('refreshFrameBtn').addEventListener('click', refreshCurrentDocView);
+    $('pdfPreviewToggleBtn').addEventListener('click', () => {
+      state.pdfViewMode = !state.pdfViewMode;
+      if (state.mode !== 'preview') setWorkspaceMode('preview');
+      else {
+        updateModeUI();
+        showFrame(false);
+      }
+    });
     $('copyPasteOpen').addEventListener('click', () => {
       if (isPopoverOpen($('copyPastePanel'))) hidePanel($('copyPastePanel'));
       else openCopyPaste(false);

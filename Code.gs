@@ -11,15 +11,15 @@ const APP_TITLE = 'ExactPrint Doc Viewer';
 const GOOGLE_DOC_MIME = 'application/vnd.google-apps.document';
 const RECENTS_KEY = 'EXACTPRINT_RECENT_DOCS_V1';
 const MAX_RECENTS = 40;
-const TAB_LEAF_FIELDS = 'tabProperties(tabId,title,parentTabId),documentTab/documentStyle(pageSize,flipPageOrientation,marginTop,marginBottom,marginLeft,marginRight)';
+const TAB_LEAF_FIELDS = 'tabProperties(tabId,title,parentTabId),documentTab(documentStyle(pageSize,flipPageOrientation,marginTop,marginBottom,marginLeft,marginRight))';
 const TAB_FIELDS_MASK =
   'documentStyle(pageSize,flipPageOrientation,marginTop,marginBottom,marginLeft,marginRight),tabs(' + TAB_LEAF_FIELDS +
   ',childTabs(' + TAB_LEAF_FIELDS +
   ',childTabs(' + TAB_LEAF_FIELDS +
   ',childTabs(' + TAB_LEAF_FIELDS +
   ',childTabs(' + TAB_LEAF_FIELDS + ')))))';
-const TEXT_BODY_FIELDS = 'body/content(paragraph/elements/textRun/content,table/tableRows/tableCells/content/paragraph/elements/textRun/content)';
-const TEXT_TAB_LEAF = 'tabProperties(tabId,title),documentTab/' + TEXT_BODY_FIELDS;
+const TEXT_BODY_FIELDS = 'body(content(paragraph(elements(textRun(content))),table(tableRows(tableCells(content(paragraph(elements(textRun(content)))))))))';
+const TEXT_TAB_LEAF = 'tabProperties(tabId,title),documentTab(' + TEXT_BODY_FIELDS + ')';
 const TEXT_FIELDS_MASK =
   TEXT_BODY_FIELDS + ',tabs(' + TEXT_TAB_LEAF +
   ',childTabs(' + TEXT_TAB_LEAF +
@@ -125,6 +125,26 @@ function buildVisitorRecents_(clientRecentIds, activeEntry, email, targetSourceI
   return out;
 }
 
+function openMasterReadOnly_(sourceId, email, recentDocsList) {
+  const masterFile = requireReadableDoc_(sourceId);
+  let activeDoc = null;
+  let docError = '';
+  try {
+    activeDoc = buildDocumentPayload_(masterFile, null, true);
+  } catch (err) {
+    docError = safeMessage_(err);
+  }
+  return {
+    recentDocs: recentDocsList || [],
+    activeDocumentId: masterFile.id,
+    newCopy: false,
+    isMasterView: true,
+    activeDoc: activeDoc,
+    docError: docError,
+    userEmail: email
+  };
+}
+
 function bootstrap_(docId, openMode, clientDocId, clientRecentIds) {
   const requestedId = LOCK_TO_MASTER ? '' : extractDocId_(docId);
   const effectiveMode = LOCK_TO_MASTER ? 'copy' : openMode;
@@ -142,6 +162,7 @@ function bootstrap_(docId, openMode, clientDocId, clientRecentIds) {
       const owned = checkOwnedDoc_(cleanClientId, email);
       const validSource = owned && (!LOCK_TO_MASTER || !owned.sourceId || owned.sourceId === MASTER_DOC_ID);
       if (validSource) {
+        ensureCopyEditorShare_(owned.id);
         const activeEntry = {
           id: owned.id,
           name: owned.name,
@@ -162,34 +183,14 @@ function bootstrap_(docId, openMode, clientDocId, clientRecentIds) {
           activeDocumentId: owned.id,
           newCopy: false,
           activeDoc: activeDoc,
-          docError: docError
+          docError: docError,
+          userEmail: email
         };
       }
     }
 
-    const created = createCopy_(targetSourceId);
-    const createdEntry = {
-      id: created.id,
-      name: created.name,
-      url: created.url,
-      sourceId: targetSourceId,
-      lastOpened: new Date().toISOString()
-    };
-    const visitorRecents = buildVisitorRecents_(clientRecentIds, createdEntry, email, targetSourceId);
-    let activeDoc = null;
-    let docError = '';
-    try {
-      activeDoc = buildDocumentPayload_({ id: created.id, name: created.name, url: created.url }, null, true);
-    } catch (err) {
-      docError = safeMessage_(err);
-    }
-    return {
-      recentDocs: visitorRecents,
-      activeDocumentId: created.id,
-      newCopy: true,
-      activeDoc: activeDoc,
-      docError: docError
-    };
+    const visitorRecents = buildVisitorRecents_(clientRecentIds, null, email, targetSourceId);
+    return openMasterReadOnly_(targetSourceId, email, visitorRecents);
   }
 
   const stored = readRecentProperty_();
@@ -251,24 +252,10 @@ function bootstrap_(docId, openMode, clientDocId, clientRecentIds) {
   }
 
   if (!activeFile) {
-    const created = createCopy_(targetSourceId);
-    const recents = readRecentProperty_();
-    let activeDoc = null;
-    let docError = '';
-    try {
-      activeDoc = buildDocumentPayload_({ id: created.id, name: created.name, url: created.url }, null, true);
-    } catch (err) {
-      docError = safeMessage_(err);
-    }
-    return {
-      recentDocs: recents,
-      activeDocumentId: created.id,
-      newCopy: true,
-      activeDoc: activeDoc,
-      docError: docError
-    };
+    return openMasterReadOnly_(targetSourceId, email, remaining);
   }
 
+  ensureCopyEditorShare_(activeFile.id);
   // Move active doc to the top with updated timestamp in a single write.
   remaining.sort(function(a, b) { return String(b.lastOpened || '').localeCompare(String(a.lastOpened || '')); });
   writeRecentProperty_(remaining);
@@ -286,8 +273,28 @@ function bootstrap_(docId, openMode, clientDocId, clientRecentIds) {
     activeDocumentId: activeEntry.id,
     newCopy: false,
     activeDoc: activeDoc,
-    docError: docError
+    docError: docError,
+    userEmail: email
   };
+}
+
+function ensureCopyEditorShare_(fileId) {
+  if (!fileId || fileId === MASTER_DOC_ID) return;
+  if (getCachedJson_('shared_v2_editor_' + fileId)) return;
+  try {
+    Drive.Permissions.create({ role: 'writer', type: 'anyone' }, fileId, { supportsAllDrives: true });
+    putCachedJson_('shared_v2_editor_' + fileId, { ok: true }, 300);
+    return;
+  } catch (ignored) {}
+  try {
+    Drive.Permissions.update({ role: 'writer' }, fileId, 'anyoneWithLink', { supportsAllDrives: true });
+    putCachedJson_('shared_v2_editor_' + fileId, { ok: true }, 300);
+    return;
+  } catch (ignored) {}
+  try {
+    DriveApp.getFileById(fileId).setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.EDIT);
+    putCachedJson_('shared_v2_editor_' + fileId, { ok: true }, 300);
+  } catch (ignored) {}
 }
 
 function createCopy_(sourceDocId) {
@@ -332,6 +339,8 @@ function createCopy_(sourceDocId) {
       } catch (ignored) {}
     }
 
+    ensureCopyEditorShare_(copyId);
+    putCachedJson_('owned_' + copyId, { id: copyId, name: copyName, url: copyUrl }, 300);
     addRecent_({
       id: copyId,
       name: copyName,
@@ -339,7 +348,23 @@ function createCopy_(sourceDocId) {
       sourceId: sourceId,
       lastOpened: new Date().toISOString()
     });
-    return { id: copyId, name: copyName, url: copyUrl, defaultName: defaultName, sourceId: sourceId };
+    let activeDoc = null;
+    const cachedSourceTabs = getCachedJson_('tabs_v3_' + sourceId);
+    if (cachedSourceTabs && cachedSourceTabs.length) {
+      putCachedJson_('tabs_v3_' + copyId, cachedSourceTabs, 300);
+      activeDoc = {
+        id: copyId, name: copyName, url: copyUrl,
+        isMaster: false,
+        tabs: cachedSourceTabs,
+        activeTabId: cachedSourceTabs[0].id,
+        previewUrl: 'https://docs.google.com/document/d/' + encodeURIComponent(copyId) + '/preview'
+      };
+    } else {
+      try {
+        activeDoc = buildDocumentPayload_({ id: copyId, name: copyName, url: copyUrl }, null, true);
+      } catch (ignored) {}
+    }
+    return { id: copyId, name: copyName, url: copyUrl, defaultName: defaultName, sourceId: sourceId, activeDoc: activeDoc };
   } catch (err) {
     const rawMsg = safeMessage_(err);
     if (/not found|insufficient|permission|forbidden|unauthorized|403|404/i.test(rawMsg)) {
@@ -351,16 +376,26 @@ function createCopy_(sourceDocId) {
 }
 
 function getDocument_(documentId, preferredTabId) {
-  const file = requireOwnedCopy_(documentId);
-  touchRecent_(file.id, file);
-  return buildDocumentPayload_(file, preferredTabId);
+  const file = requireReadableDoc_(documentId);
+  if (!file.isMaster) {
+    ensureCopyEditorShare_(file.id);
+    touchRecent_(file.id, file);
+  }
+  return buildDocumentPayload_(file, preferredTabId, Boolean(file.isMaster));
 }
 
 function fetchDocMetadata_(fileId) {
   try {
     return Docs.Documents.get(fileId, { includeTabsContent: true, fields: TAB_FIELDS_MASK });
   } catch (fieldsErr) {
-    return Docs.Documents.get(fileId, { includeTabsContent: true });
+    try {
+      return Docs.Documents.get(fileId, {
+        includeTabsContent: true,
+        fields: 'documentStyle,tabs(tabProperties,documentTab(documentStyle),childTabs(tabProperties,documentTab(documentStyle)))'
+      });
+    } catch (simpleErr) {
+      return Docs.Documents.get(fileId, { includeTabsContent: true });
+    }
   }
 }
 
@@ -388,16 +423,12 @@ function invalidateDocCache_(id) {
   } catch (ignored) {}
 }
 
-function buildDocumentPayload_(file, preferredTabId, skipMasterSync) {
+function buildDocumentPayload_(file, preferredTabId) {
   try {
     const cacheKey = 'tabs_v3_' + file.id;
     let tabs = getCachedJson_(cacheKey);
     if (!tabs || !tabs.length) {
-      let doc = fetchDocMetadata_(file.id);
-      if (!skipMasterSync && file.id !== MASTER_DOC_ID) {
-        const synced = syncCopyStylesWithMaster_(file.id, null, doc);
-        if (synced) doc = fetchDocMetadata_(file.id);
-      }
+      const doc = fetchDocMetadata_(file.id);
       tabs = [];
       (doc.tabs || []).forEach(function(tab) { flattenTab_(tab, tabs); });
       // Legacy/single-tab documents can omit the tabs collection.
@@ -421,6 +452,7 @@ function buildDocumentPayload_(file, preferredTabId, skipMasterSync) {
     const selected = tabs.some(function(t) { return t.id === preferredTabId; }) ? preferredTabId : tabs[0].id;
     return {
       id: file.id, name: file.name, url: file.url,
+      isMaster: file.id === MASTER_DOC_ID,
       tabs: tabs, activeTabId: selected,
       previewUrl: 'https://docs.google.com/document/d/' + encodeURIComponent(file.id) + '/preview'
     };
@@ -639,7 +671,7 @@ function replaceAll_(documentId, findText, replaceText, scope, tabId) {
 }
 
 function getTabText_(documentId, tabId) {
-  const file = requireOwnedCopy_(documentId);
+  const file = requireReadableDoc_(documentId);
   let doc;
   try {
     doc = Docs.Documents.get(file.id, { includeTabsContent: true, fields: TEXT_FIELDS_MASK });
@@ -732,8 +764,8 @@ function appendToTab_(documentId, tabId, text) {
 }
 
 function exportPdf_(documentId, tabId) {
-  const file = requireOwnedCopy_(documentId);
-  syncCopyStylesWithMaster_(file.id, tabId ? [tabId] : null);
+  const file = requireReadableDoc_(documentId);
+  if (!file.isMaster) syncCopyStylesWithMaster_(file.id, tabId ? [tabId] : null);
   const tabQuery = tabId && tabId !== 'all' && tabId !== 'legacy' ? '&tab=' + encodeURIComponent(tabId) : '';
   const url = 'https://docs.google.com/document/d/' + encodeURIComponent(file.id) + '/export?format=pdf' + tabQuery;
   try {
@@ -753,10 +785,10 @@ function exportPdf_(documentId, tabId) {
 }
 
 function exportPdfBatch_(documentId, tabIds) {
-  const file = requireOwnedCopy_(documentId);
+  const file = requireReadableDoc_(documentId);
   const ids = Array.isArray(tabIds) ? tabIds : [];
   if (!ids.length) return [];
-  syncCopyStylesWithMaster_(file.id, ids);
+  if (!file.isMaster) syncCopyStylesWithMaster_(file.id, ids);
   const token = ScriptApp.getOAuthToken();
   const baseName = file.name.replace(/[\\/:*?"<>|]/g, '_') + '.pdf';
   const requests = ids.map(function(tabId) {
@@ -788,7 +820,7 @@ function exportPdfBatch_(documentId, tabIds) {
 }
 
 function exportHtml_(documentId, tabId) {
-  const file = requireOwnedCopy_(documentId);
+  const file = requireReadableDoc_(documentId);
   const tabQuery = tabId && tabId !== 'all' && tabId !== 'legacy' ? '&tab=' + encodeURIComponent(tabId) : '';
   const url = 'https://docs.google.com/document/d/' + encodeURIComponent(file.id) + '/export?format=html' + tabQuery;
   try {
@@ -842,6 +874,50 @@ function removeRecent_(id) {
   invalidateDocCache_(id);
   const list = readRecentProperty_().filter(function(x) { return x.id !== id; });
   writeRecentProperty_(list);
+}
+
+function requireReadableDoc_(documentId) {
+  const id = String(documentId || '');
+  if (!id) throw new Error('No document selected.');
+  if (id === MASTER_DOC_ID) {
+    const cachedMaster = getCachedJson_('readable_master_' + id);
+    if (cachedMaster && cachedMaster.id === id) return cachedMaster;
+    const activeEmail = (Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail() || '').trim();
+    try {
+      const meta = Drive.Files.get(id, { fields: 'id,name,webViewLink,trashed,mimeType', supportsAllDrives: true });
+      if (!meta || meta.trashed || meta.mimeType !== GOOGLE_DOC_MIME) {
+        throw new Error('The Master Google Doc is not available.');
+      }
+      const res = {
+        id: meta.id,
+        name: meta.name || 'Master Document',
+        url: meta.webViewLink || ('https://docs.google.com/document/d/' + encodeURIComponent(meta.id) + '/preview'),
+        isMaster: true
+      };
+      putCachedJson_('readable_master_' + id, res, 120);
+      return res;
+    } catch (driveErr) {
+      try {
+        const file = DriveApp.getFileById(id);
+        if (file.isTrashed() || file.getMimeType() !== MimeType.GOOGLE_DOCS) {
+          throw new Error('The Master Google Doc is not available.');
+        }
+        const fallback = { id: file.getId(), name: file.getName(), url: file.getUrl(), isMaster: true };
+        putCachedJson_('readable_master_' + id, fallback, 120);
+        return fallback;
+      } catch (err) {
+        const msg = safeMessage_(err || driveErr);
+        if (/not found|insufficient|permission|forbidden|unauthorized|403|404/i.test(msg)) {
+          const acct = activeEmail ? ' (' + activeEmail + ')' : '';
+          throw new Error('Access denied: You need Viewer permission on the Master Google Doc' + acct + '. Ask the owner to share the Master Doc with you.');
+        }
+        throw new Error('Could not open the Master Google Doc. ' + msg);
+      }
+    }
+  }
+  const owned = requireOwnedCopy_(id);
+  owned.isMaster = false;
+  return owned;
 }
 
 function requireOwnedCopy_(documentId) {
@@ -964,3 +1040,32 @@ function writeRecentProperty_(list) { PropertiesService.getUserProperties().setP
 function assertConfigured_() { if (!MASTER_DOC_ID || MASTER_DOC_ID === 'YOUR_MASTER_DOC_ID') throw new Error('Set MASTER_DOC_ID in Code.gs before deploying.'); }
 function safeMessage_(err) { return String(err && err.message ? err.message : err || 'Unexpected error').slice(0, 700); }
 function jsonOutput_(value) { return ContentService.createTextOutput(JSON.stringify(value)).setMimeType(ContentService.MimeType.JSON); }
+
+/**
+ * Owner-only manual helper (run from Apps Script editor) to move cluttered
+ * "SSC ALL DOCS - ..." / exactPrintCopy duplicates from your Drive to Trash.
+ */
+function cleanupMasterCopiesFromMyDrive() {
+  let trashedCount = 0;
+  let pageToken = null;
+  do {
+    const res = Drive.Files.list({
+      q: "mimeType='application/vnd.google-apps.document' and trashed=false and 'me' in owners and (name contains 'SSC ALL DOCS - ' or appProperties has { key='exactPrintCopy' and value='1' })",
+      fields: 'nextPageToken,files(id,name)',
+      pageSize: 100,
+      pageToken: pageToken || undefined
+    });
+    const files = res.files || [];
+    for (let i = 0; i < files.length; i++) {
+      if (files[i].id === MASTER_DOC_ID) continue;
+      try {
+        Drive.Files.update({ trashed: true }, files[i].id);
+        trashedCount++;
+      } catch (ignored) {}
+    }
+    pageToken = res.nextPageToken || null;
+  } while (pageToken);
+  writeRecentProperty_([]);
+  Logger.log('Moved ' + trashedCount + ' duplicate copies to Trash.');
+  return trashedCount;
+}
