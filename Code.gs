@@ -38,7 +38,9 @@ function doGet(e) {
     }
   }
   const template = HtmlService.createTemplateFromFile('index');
-  template.appUrl = ScriptApp.getService().getUrl() || '';
+  let appUrl = '';
+  try { appUrl = ScriptApp.getService().getUrl() || ''; } catch (ignored) {}
+  template.appUrl = appUrl;
   return template.evaluate()
     .setTitle(APP_TITLE)
     .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover');
@@ -140,7 +142,6 @@ function bootstrap_(docId, openMode, clientDocId, clientRecentIds) {
       const owned = checkOwnedDoc_(cleanClientId, email);
       const validSource = owned && (!LOCK_TO_MASTER || !owned.sourceId || owned.sourceId === MASTER_DOC_ID);
       if (validSource) {
-        ensureCopyShared_(owned.id);
         const activeEntry = {
           id: owned.id,
           name: owned.name,
@@ -268,7 +269,6 @@ function bootstrap_(docId, openMode, clientDocId, clientRecentIds) {
     };
   }
 
-  ensureCopyShared_(activeFile.id);
   // Move active doc to the top with updated timestamp in a single write.
   remaining.sort(function(a, b) { return String(b.lastOpened || '').localeCompare(String(a.lastOpened || '')); });
   writeRecentProperty_(remaining);
@@ -290,35 +290,23 @@ function bootstrap_(docId, openMode, clientDocId, clientRecentIds) {
   };
 }
 
-function ensureCopyShared_(fileId) {
-  if (!fileId || fileId === MASTER_DOC_ID) return;
-  if (getCachedJson_('shared_v1_' + fileId)) return;
-  try {
-    Drive.Permissions.create({ role: 'writer', type: 'anyone' }, fileId, { supportsAllDrives: true });
-    putCachedJson_('shared_v1_' + fileId, { ok: true }, 300);
-    return;
-  } catch (ignored) {}
-  try {
-    DriveApp.getFileById(fileId).setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.EDIT);
-    putCachedJson_('shared_v1_' + fileId, { ok: true }, 300);
-    return;
-  } catch (ignored) {}
-  try {
-    Drive.Permissions.create({ role: 'reader', type: 'anyone' }, fileId, { supportsAllDrives: true });
-    putCachedJson_('shared_v1_' + fileId, { ok: true }, 300);
-  } catch (ignored) {}
-}
-
 function createCopy_(sourceDocId) {
   const sourceId = (LOCK_TO_MASTER ? '' : extractDocId_(sourceDocId)) || MASTER_DOC_ID;
   if (!sourceId || sourceId === 'YOUR_MASTER_DOC_ID') {
     throw new Error('Provide a Google Doc ID or set MASTER_DOC_ID in Code.gs before deploying.');
   }
   const stamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'dd-MM-yyyy');
+  const activeEmail = (Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail() || '').trim();
   try {
-    const baseMeta = Drive.Files.get(sourceId, { fields: 'id,name,trashed,mimeType', supportsAllDrives: true });
+    const baseMeta = Drive.Files.get(sourceId, {
+      fields: 'id,name,trashed,mimeType,capabilities(canCopy)',
+      supportsAllDrives: true
+    });
     if (!baseMeta || baseMeta.trashed || baseMeta.mimeType !== GOOGLE_DOC_MIME) {
       throw new Error('The specified document is not an available Google Doc.');
+    }
+    if (baseMeta.capabilities && baseMeta.capabilities.canCopy === false) {
+      throw new Error('Copying is disabled on the Master Google Doc. Ask the owner to allow viewers to make a copy.');
     }
     const baseName = sourceId === MASTER_DOC_ID ? 'SSC ALL DOCS' : baseMeta.name;
     const defaultName = baseName + ' - ' + stamp;
@@ -344,7 +332,6 @@ function createCopy_(sourceDocId) {
       } catch (ignored) {}
     }
 
-    ensureCopyShared_(copyId);
     addRecent_({
       id: copyId,
       name: copyName,
@@ -354,13 +341,17 @@ function createCopy_(sourceDocId) {
     });
     return { id: copyId, name: copyName, url: copyUrl, defaultName: defaultName, sourceId: sourceId };
   } catch (err) {
-    throw new Error('Could not create a personal copy. Confirm the document is accessible and Drive authorization is granted. ' + safeMessage_(err));
+    const rawMsg = safeMessage_(err);
+    if (/not found|insufficient|permission|forbidden|unauthorized|403|404/i.test(rawMsg)) {
+      const acct = activeEmail ? ' (' + activeEmail + ')' : '';
+      throw new Error('Access denied: You need Viewer permission on the Master Google Doc' + acct + '. Ask the owner to share the Master Doc with you.');
+    }
+    throw new Error('Could not create a personal copy. ' + rawMsg);
   }
 }
 
 function getDocument_(documentId, preferredTabId) {
   const file = requireOwnedCopy_(documentId);
-  ensureCopyShared_(file.id);
   touchRecent_(file.id, file);
   return buildDocumentPayload_(file, preferredTabId);
 }

@@ -4056,8 +4056,8 @@
 
     function scheduleBackgroundRecentsSync() {
       const run = () => {
-        const ids = getVisitorRecentIdsParam();
-        call('syncRecents', [ids]).then(fresh => {
+        const args = hasAppsScriptHost() ? [] : [getVisitorRecentIdsParam()];
+        call('syncRecents', args).then(fresh => {
           if (Array.isArray(fresh)) {
             setRecent(fresh);
             saveVisitorState();
@@ -4215,8 +4215,11 @@
 
       const clientDocId = (visitor && visitor.activeId) || (snap && snap.doc && snap.doc.id) || '';
       const clientRecentIds = getVisitorRecentIdsParam();
+      const bootstrapArgs = hasAppsScriptHost()
+        ? [state.masterDocId, state.openMode]
+        : [state.masterDocId, state.openMode, clientDocId, clientRecentIds];
 
-      call('bootstrap', [state.masterDocId, state.openMode, clientDocId, clientRecentIds]).then(data => {
+      call('bootstrap', bootstrapArgs).then(data => {
         state.recent = data.recentDocs || [];
         state.isNew = !!data.newCopy;
         setRecent(state.recent);
@@ -4260,14 +4263,28 @@
           setEmptyState(true);
         }
       }).catch(e => {
-        if (warmedDocId) {
-          toast('Sync warning: ' + e.message);
+        const msg = String((e && e.message) || e || '');
+        const isAccessErr = /Access denied|Viewer permission|not have .*access/i.test(msg);
+        if (warmedDocId && !isAccessErr) {
+          toast('Sync warning: ' + msg);
           return;
+        }
+        if (isAccessErr) {
+          safeStorageSet(STORAGE_KEYS.cachedDoc, '');
+          safeStorageSet(STORAGE_KEYS.visitorRecents, '');
+          clearDocFrameCache();
+          state.id = null;
+          state.name = '';
+          state.url = '';
+          state.tabs = [];
+          state.recent = [];
+          renderTabs();
+          setRecent([]);
         }
         setLoader(false);
         updateMetaUI();
-        setEmptyState(true, 'Workspace unavailable', e.message, true);
-        toast(e.message);
+        setEmptyState(true, isAccessErr ? 'Access restricted' : 'Workspace unavailable', msg, true);
+        toast(msg);
       });
     }
 
