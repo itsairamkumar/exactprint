@@ -10,9 +10,9 @@ const APP_TITLE = 'ExactPrint Doc Viewer';
 const GOOGLE_DOC_MIME = 'application/vnd.google-apps.document';
 const RECENTS_KEY = 'EXACTPRINT_RECENT_DOCS_V1';
 const MAX_RECENTS = 40;
-const TAB_LEAF_FIELDS = 'tabProperti  es(tabId,title,parentTabId),documentTab/documentStyle/pageSize';
+const TAB_LEAF_FIELDS = 'tabProperties(tabId,title,parentTabId),documentTab/documentStyle(pageSize,flipPageOrientation,marginTop,marginBottom,marginLeft,marginRight)';
 const TAB_FIELDS_MASK =
-  'documentStyle/pageSize,tabs(' + TAB_LEAF_FIELDS +
+  'documentStyle(pageSize,flipPageOrientation,marginTop,marginBottom,marginLeft,marginRight),tabs(' + TAB_LEAF_FIELDS +
   ',childTabs(' + TAB_LEAF_FIELDS +
   ',childTabs(' + TAB_LEAF_FIELDS +
   ',childTabs(' + TAB_LEAF_FIELDS +
@@ -260,13 +260,13 @@ function putCachedJson_(key, value, ttlSeconds) {
 
 function invalidateDocCache_(id) {
   try {
-    CacheService.getUserCache().removeAll(['owned_' + id, 'tabs_' + id]);
+    CacheService.getUserCache().removeAll(['owned_' + id, 'tabs_v3_' + id]);
   } catch (ignored) {}
 }
 
 function buildDocumentPayload_(file, preferredTabId) {
   try {
-    const cacheKey = 'tabs_' + file.id;
+    const cacheKey = 'tabs_v3_' + file.id;
     let tabs = getCachedJson_(cacheKey);
     if (!tabs || !tabs.length) {
       const doc = fetchDocMetadata_(file.id);
@@ -274,8 +274,19 @@ function buildDocumentPayload_(file, preferredTabId) {
       (doc.tabs || []).forEach(function(tab) { flattenTab_(tab, tabs); });
       // Legacy/single-tab documents can omit the tabs collection.
       if (!tabs.length) {
-        const size = doc.documentStyle && doc.documentStyle.pageSize;
-        tabs.push({ id: 'legacy', title: 'Document', parentTabId: null, depth: 0, orientation: orientation_(size), width: size && size.width, height: size && size.height });
+        const meta = extractStyleMeta_(doc.documentStyle);
+        tabs.push({
+          id: 'legacy',
+          title: 'Document',
+          parentTabId: null,
+          depth: 0,
+          orientation: meta.orientation,
+          width: meta.width,
+          height: meta.height,
+          widthIn: meta.widthIn,
+          heightIn: meta.heightIn,
+          marginsIn: meta.marginsIn
+        });
       }
       putCachedJson_(cacheKey, tabs, 300);
     }
@@ -294,13 +305,59 @@ function flattenTab_(tab, result, depth) {
   depth = depth || 0;
   const props = tab.tabProperties || {};
   const dt = tab.documentTab || {};
-  const size = (dt.documentStyle && dt.documentStyle.pageSize) || null;
+  const meta = extractStyleMeta_(dt.documentStyle);
   result.push({
-    id: props.tabId || '', title: props.title || 'Untitled tab',
-    parentTabId: props.parentTabId || null, depth: depth,
-    orientation: orientation_(size), width: size && size.width, height: size && size.height
+    id: props.tabId || '',
+    title: props.title || 'Untitled tab',
+    parentTabId: props.parentTabId || null,
+    depth: depth,
+    orientation: meta.orientation,
+    width: meta.width,
+    height: meta.height,
+    widthIn: meta.widthIn,
+    heightIn: meta.heightIn,
+    marginsIn: meta.marginsIn
   });
   (tab.childTabs || []).forEach(function(child) { flattenTab_(child, result, depth + 1); });
+}
+
+function dimToInches_(dim, fallbackIn) {
+  if (!dim || dim.magnitude == null) return fallbackIn;
+  const val = Number(dim.magnitude);
+  if (!isFinite(val)) return fallbackIn;
+  const unit = String(dim.unit || 'PT').toUpperCase();
+  if (unit === 'PT') return Number((val / 72).toFixed(3));
+  if (unit === 'IN') return Number(val.toFixed(3));
+  if (unit === 'MM') return Number((val / 25.4).toFixed(3));
+  if (unit === 'CM') return Number((val / 2.54).toFixed(3));
+  return Number((val / 72).toFixed(3));
+}
+
+function extractStyleMeta_(style) {
+  const s = style || {};
+  const size = s.pageSize || null;
+  // Default to A4 (8.27" x 11.69") and 0.5" margins when omitted; swap dimensions if flipPageOrientation is true.
+  let widthIn = dimToInches_(size && size.width, 8.27);
+  let heightIn = dimToInches_(size && size.height, 11.69);
+  if (s.flipPageOrientation && heightIn > widthIn) {
+    const tmp = widthIn;
+    widthIn = heightIn;
+    heightIn = tmp;
+  }
+  const orient = widthIn > heightIn ? 'L' : 'P';
+  return {
+    orientation: orient,
+    width: size && size.width,
+    height: size && size.height,
+    widthIn: widthIn,
+    heightIn: heightIn,
+    marginsIn: {
+      top: dimToInches_(s.marginTop, 0.5),
+      bottom: dimToInches_(s.marginBottom, 0.5),
+      left: dimToInches_(s.marginLeft, 0.5),
+      right: dimToInches_(s.marginRight, 0.5)
+    }
+  };
 }
 
 function orientation_(size) {

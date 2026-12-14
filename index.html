@@ -1803,7 +1803,7 @@
         margin: 0 auto;
       }
       .live-print-html-section {
-        padding: 12mm;
+        padding: 0;
         background: #fff;
         color: #000;
         break-after: page;
@@ -1815,6 +1815,7 @@
       }
     }
   </style>
+  <style id="dynamicPrintPageStyle"></style>
 </head>
 <body>
   <a href="#mainContent" class="skip-link visually-hidden">Skip to document</a>
@@ -2291,7 +2292,7 @@
       docId: 'exactprint_doc_id_v1',
       openMode: 'exactprint_open_mode_v1',
       sig: 'exactprint_cfg_sig_v1',
-      cachedDoc: 'exactprint_cached_doc_v1'
+      cachedDoc: 'exactprint_cached_doc_v2'
     };
     const MAX_CACHED_PREVIEW_FRAMES = 8;
     const MAX_CACHED_EDIT_FRAMES = 1;
@@ -2687,12 +2688,49 @@
       updateCanvasHeader();
     }
 
+    function formatPaperLabel(wIn, hIn) {
+      const w = Number(wIn) || 8.27;
+      const h = Number(hIn) || 11.69;
+      const minS = Math.min(w, h);
+      const maxS = Math.max(w, h);
+      if (Math.abs(minS - 8.27) < 0.08 && Math.abs(maxS - 11.69) < 0.08) return 'A4';
+      if (Math.abs(minS - 8.5) < 0.08 && Math.abs(maxS - 11) < 0.08) return 'Letter';
+      if (Math.abs(minS - 8.5) < 0.08 && Math.abs(maxS - 14) < 0.08) return 'Legal';
+      return w.toFixed(2) + '″×' + h.toFixed(2) + '″';
+    }
+
+    function formatPageSizeCss(wIn, hIn) {
+      const w = Number(wIn) || 8.27;
+      const h = Number(hIn) || 11.69;
+      const orientWord = w > h ? 'landscape' : 'portrait';
+      const minS = Math.min(w, h);
+      const maxS = Math.max(w, h);
+      if (Math.abs(minS - 8.27) < 0.08 && Math.abs(maxS - 11.69) < 0.08) return 'A4 ' + orientWord;
+      if (Math.abs(minS - 8.5) < 0.08 && Math.abs(maxS - 11) < 0.08) return 'letter ' + orientWord;
+      if (Math.abs(minS - 8.5) < 0.08 && Math.abs(maxS - 14) < 0.08) return 'legal ' + orientWord;
+      return w + 'in ' + h + 'in';
+    }
+
+    function formatTabSetupSummary(t) {
+      if (!t) return '';
+      const wIn = Number(t.widthIn) || 8.27;
+      const hIn = Number(t.heightIn) || 11.69;
+      const paper = formatPaperLabel(wIn, hIn);
+      const orient = (t.orientation === 'L' || wIn > hIn) ? 'Landscape' : 'Portrait';
+      const m = t.marginsIn || { top: 0.5, bottom: 0.5, left: 0.5, right: 0.5 };
+      const sameM = Math.abs(m.top - m.bottom) < 0.02 && Math.abs(m.top - m.left) < 0.02 && Math.abs(m.top - m.right) < 0.02;
+      const marginTxt = sameM
+        ? 'Margins ' + m.top + '″'
+        : 'Margins ' + m.top + '/' + m.right + '/' + m.bottom + '/' + m.left + '″';
+      return paper + ' · ' + orient + ' · ' + marginTxt;
+    }
+
     function updateCanvasHeader() {
       const t = activeTab();
       const idx = t ? state.tabs.findIndex(x => x.id === t.id) : -1;
       $('canvasTitle').textContent = state.mode === 'edit' ? 'Edit personal copy' : 'Exact layout preview';
       $('canvasSubtitle').textContent = t
-        ? t.title + ' · ' + (t.orientation === 'L' ? 'Landscape' : 'Portrait') + (state.mode === 'edit' ? ' · Native Google Docs editor' : '')
+        ? t.title + ' · ' + formatTabSetupSummary(t) + (state.mode === 'edit' ? ' · Native Google Docs editor' : '')
         : 'Select a tab to view';
 
       $('mobileTabName').textContent = t ? t.title : 'No tab selected';
@@ -3348,11 +3386,63 @@
       state.printBlobUrls = [];
       state.printPageMeta = [];
       state.singlePdfBlobUrl = null;
+      const dynStyle = $('dynamicPrintPageStyle');
+      if (dynStyle) dynStyle.textContent = '';
       $('livePrintPages').replaceChildren();
       $('printStage').replaceChildren();
       $('livePrintNowBtn').disabled = true;
       $('livePrintNewTabBtn').hidden = true;
       $('livePrintStatus').hidden = false;
+    }
+
+    function applySameTabPrintPageCss(pageMeta) {
+      const dynStyle = $('dynamicPrintPageStyle');
+      if (!dynStyle) return;
+      if (!pageMeta || !pageMeta.length) {
+        dynStyle.textContent = '';
+        return;
+      }
+      const first = pageMeta[0];
+      const uniform = pageMeta.every(m =>
+        Math.abs(m.wIn - first.wIn) < 0.05 && Math.abs(m.hIn - first.hIn) < 0.05
+      );
+      if (uniform) {
+        dynStyle.textContent =
+          '@media print{' +
+          '@page{size:' + formatPageSizeCss(first.wIn, first.hIn) + ';margin:0}' +
+          '.live-print-sheet{width:100%!important;height:99.7vh!important;max-height:99.7vh!important}' +
+          '}';
+        return;
+      }
+      const sizeMap = new Map();
+      let pageRules = '@page{margin:0}';
+      let sheetRules = '';
+      const stageNodes = $('printStage').children;
+      for (let i = 0; i < pageMeta.length; i++) {
+        const m = pageMeta[i];
+        const key = m.wIn + 'x' + m.hIn;
+        if (!sizeMap.has(key)) {
+          const name = 'pg_' + sizeMap.size;
+          sizeMap.set(key, name);
+          pageRules += '@page ' + name + '{size:' + formatPageSizeCss(m.wIn, m.hIn) + ';margin:0}';
+          sheetRules += '.live-print-sheet[data-pg="' + name + '"]{page:' + name + ';width:100%!important;height:' + Math.max(1, m.hIn - 0.03).toFixed(3) + 'in!important;max-height:' + Math.max(1, m.hIn - 0.03).toFixed(3) + 'in!important}';
+        }
+        m.pgName = sizeMap.get(key);
+        if (stageNodes[i]) stageNodes[i].setAttribute('data-pg', m.pgName);
+      }
+      dynStyle.textContent = '@media print{' + pageRules + sheetRules + '}';
+    }
+
+    function applyHtmlFallbackPageCss(tabObj) {
+      const dynStyle = $('dynamicPrintPageStyle');
+      if (!dynStyle) return;
+      const t = tabObj || activeTab() || {};
+      const wIn = Number(t.widthIn) || 8.27;
+      const hIn = Number(t.heightIn) || 11.69;
+      const m = t.marginsIn || { top: 0.5, bottom: 0.5, left: 0.5, right: 0.5 };
+      dynStyle.textContent =
+        '@media print{@page{size:' + formatPageSizeCss(wIn, hIn) + ';margin:' +
+        m.top + 'in ' + m.right + 'in ' + m.bottom + 'in ' + m.left + 'in}}';
     }
 
     function setLivePrintStatus(text, showSpinner) {
@@ -3375,12 +3465,12 @@
         Math.abs(m.wIn - first.wIn) < 0.05 && Math.abs(m.hIn - first.hIn) < 0.05
       );
       if (uniform) {
-        return '@page{size:' + first.wIn + 'in ' + first.hIn + 'in;margin:0}' +
+        return '@page{size:' + formatPageSizeCss(first.wIn, first.hIn) + ';margin:0}' +
           '@media print{' +
           'html,body{margin:0!important;padding:0!important;background:#fff!important}' +
           '.bar{display:none!important}' +
           '.sheets{display:block!important;padding:0!important;gap:0!important}' +
-          '.sheet{display:block!important;width:100%!important;height:99vh!important;max-height:99vh!important;overflow:hidden!important;margin:0!important;padding:0!important;box-shadow:none!important;border-radius:0!important;break-inside:avoid!important;page-break-inside:avoid!important;break-after:page!important;page-break-after:always!important}' +
+          '.sheet{display:block!important;width:100%!important;height:99.7vh!important;max-height:99.7vh!important;overflow:hidden!important;margin:0!important;padding:0!important;box-shadow:none!important;border-radius:0!important;break-inside:avoid!important;page-break-inside:avoid!important;break-after:page!important;page-break-after:always!important}' +
           '.sheet:last-child{break-after:auto!important;page-break-after:auto!important}' +
           '.sheet img{display:block!important;width:100%!important;height:100%!important;object-fit:contain!important}' +
           '.badge{display:none!important}' +
@@ -3395,8 +3485,8 @@
         if (!sizeMap.has(key)) {
           const name = 'pg_' + sizeMap.size;
           sizeMap.set(key, name);
-          pageRules += '@page ' + name + '{size:' + m.wIn + 'in ' + m.hIn + 'in;margin:0}';
-          sheetRules += '.sheet[data-pg="' + name + '"]{page:' + name + ';width:' + Math.max(1, m.wIn - 0.02).toFixed(3) + 'in!important;height:' + Math.max(1, m.hIn - 0.06).toFixed(3) + 'in!important}';
+          pageRules += '@page ' + name + '{size:' + formatPageSizeCss(m.wIn, m.hIn) + ';margin:0}';
+          sheetRules += '.sheet[data-pg="' + name + '"]{page:' + name + ';width:100%!important;height:' + Math.max(1, m.hIn - 0.03).toFixed(3) + 'in!important;max-height:' + Math.max(1, m.hIn - 0.03).toFixed(3) + 'in!important}';
         }
         m.pgName = sizeMap.get(key);
       }
@@ -3471,11 +3561,14 @@
         return true;
       }
       if (state.printHtmlMode) {
+        const t = activeTab() || {};
+        const m = t.marginsIn || { top: 0.5, bottom: 0.5, left: 0.5, right: 0.5 };
+        const pageCss = formatPageSizeCss(t.widthIn || 8.27, t.heightIn || 11.69);
         const stageHtml = $('printStage').innerHTML;
         win.document.open();
         win.document.write(
           '<!doctype html><html><head><meta charset="utf-8"><title>' + esc(state.name || 'ExactPrint') + '<' + '/title>' +
-          '<style>@page{margin:10mm}body{margin:0;background:#fff}.live-print-html-section{break-after:page;page-break-after:always}.live-print-html-section:last-child{break-after:auto;page-break-after:auto}<' + '/style>' +
+          '<style>@page{size:' + pageCss + ';margin:' + m.top + 'in ' + m.right + 'in ' + m.bottom + 'in ' + m.left + 'in}body{margin:0;background:#fff}.live-print-html-section{break-after:page;page-break-after:always}.live-print-html-section:last-child{break-after:auto;page-break-after:auto}<' + '/style>' +
           '<' + '/head><body>' + stageHtml + '<' + '/body><' + '/html>'
         );
         win.document.close();
@@ -3586,7 +3679,7 @@
       state.pdfCache.set(key, val);
     }
 
-    async function fetchPdfExportList(docId, targetTabIds, token, printWin) {
+    async function fetchPdfExportList(docId, targetTabIds, token) {
       const resultsByTab = new Map();
       const missing = [];
       for (let i = 0; i < targetTabIds.length; i++) {
@@ -3606,10 +3699,6 @@
             ? 'Fetched ' + fetchedCount + ' of ' + targetTabIds.length + ' selected tabs…'
             : 'Preparing live print pages…';
           setLivePrintStatus(msg, true);
-          if (printWin && !printWin.closed) {
-            const st = printWin.document.getElementById('lpStatusText');
-            if (st) st.textContent = msg;
-          }
         };
 
         const titleFor = tabId => {
@@ -3713,21 +3802,15 @@
       });
     }
 
-    async function appendPdfPagesToLivePrint(pdfDoc, tabTitle, token, pageCounter, printWin, winDecodes) {
+    async function appendPdfPagesToLivePrint(pdfDoc, tabTitle, token, pageCounter, decodes) {
       const numPages = pdfDoc.numPages;
-      const previewFrag = document.createDocumentFragment();
-      const stageFrag = document.createDocumentFragment();
-      const decodes = [];
+      const pagesEl = $('livePrintPages');
+      const stageEl = $('printStage');
 
       for (let p = 1; p <= numPages; p++) {
         if (state.printJobToken !== token) return;
         pageCounter.done++;
-        const msg = 'Rendering ' + tabTitle + ' — page ' + p + ' of ' + numPages + '…';
-        setLivePrintStatus(msg, true);
-        if (printWin && !printWin.closed) {
-          const st = printWin.document.getElementById('lpStatusText');
-          if (st) st.textContent = msg;
-        }
+        setLivePrintStatus('Rendering ' + tabTitle + ' — page ' + p + ' of ' + numPages + '…', true);
 
         const page = await pdfDoc.getPage(p);
         const vp1 = page.getViewport({ scale: 1 });
@@ -3759,49 +3842,35 @@
         const orient = isLandscape ? 'L' : 'P';
         const label = (tabTitle ? tabTitle + ' · ' : '') + 'Page ' + p + '/' + numPages;
 
-        const meta = { url: objUrl, wIn, hIn, orient, label };
-        state.printPageMeta.push(meta);
+        state.printPageMeta.push({ url: objUrl, wIn, hIn, orient, label });
 
-        if (printWin && !printWin.closed) {
-          const wImg = appendSheetToPrintWindow(printWin, meta);
-          if (wImg && typeof wImg.decode === 'function') {
-            winDecodes.push(wImg.decode().catch(() => {}));
-          }
-        } else if (!printWin) {
-          const card = document.createElement('div');
-          card.className = 'live-preview-card' + (isLandscape ? ' landscape' : '');
-          const pImg = document.createElement('img');
-          pImg.src = objUrl;
-          pImg.alt = tabTitle + ' — Page ' + p;
-          pImg.decoding = 'sync';
-          const badge = document.createElement('span');
-          badge.className = 'live-preview-badge';
-          badge.textContent = label;
-          card.append(pImg, badge);
-          previewFrag.appendChild(card);
+        const card = document.createElement('div');
+        card.className = 'live-preview-card' + (isLandscape ? ' landscape' : '');
+        const pImg = document.createElement('img');
+        pImg.src = objUrl;
+        pImg.alt = tabTitle + ' — Page ' + p;
+        pImg.decoding = 'async';
+        const badge = document.createElement('span');
+        badge.className = 'live-preview-badge';
+        badge.textContent = label;
+        card.append(pImg, badge);
+        pagesEl.appendChild(card);
 
-          const sheet = document.createElement('div');
-          sheet.className = 'live-print-sheet';
-          sheet.dataset.orient = orient;
-          const sImg = document.createElement('img');
-          sImg.src = objUrl;
-          sImg.alt = '';
-          sImg.decoding = 'sync';
-          sheet.appendChild(sImg);
-          stageFrag.appendChild(sheet);
+        const sheet = document.createElement('div');
+        sheet.className = 'live-print-sheet';
+        sheet.dataset.orient = orient;
+        const sImg = document.createElement('img');
+        sImg.src = objUrl;
+        sImg.alt = '';
+        sImg.decoding = 'sync';
+        sheet.appendChild(sImg);
+        stageEl.appendChild(sheet);
 
-          if (typeof sImg.decode === 'function') {
-            decodes.push(sImg.decode().catch(() => {}));
-          }
+        if (typeof sImg.decode === 'function') {
+          decodes.push(sImg.decode().catch(() => {}));
         }
 
         if (p % 2 === 0) await yieldToMain();
-      }
-
-      if (!printWin) {
-        $('livePrintPages').appendChild(previewFrag);
-        $('printStage').appendChild(stageFrag);
-        await Promise.all(decodes);
       }
     }
 
@@ -3841,20 +3910,16 @@
       if ($('printDialog').open) $('printDialog').close();
       clearLivePrintStage();
       const token = state.printJobToken;
+      const inIframe = window !== window.top;
 
-      const printWin = window.open('', '_blank');
-      if (printWin) {
-        initPrintWindowShell(printWin, 'Live Print View — ' + (state.name || 'Document'), label);
-      } else {
-        $('livePrintTitle').textContent = 'Live Print View — ' + (state.name || 'Document');
-        $('livePrintSub').textContent = label;
-        setLivePrintStatus('Connecting to Google Docs to render exact layout…', true);
-        $('livePrintDialog').showModal();
-      }
+      $('livePrintTitle').textContent = 'Live Print View — ' + (state.name || 'Document');
+      $('livePrintSub').textContent = label;
+      setLivePrintStatus('Connecting to Google Docs to render exact layout…', true);
+      $('livePrintDialog').showModal();
 
       try {
         const pdfJsLoad = ensurePdfJs().catch(() => null);
-        const pdfResults = await fetchPdfExportList(state.id, targetTabIds, token, printWin);
+        const pdfResults = await fetchPdfExportList(state.id, targetTabIds, token);
 
         if (state.printJobToken !== token) return;
         const pdfjsLib = await pdfJsLoad;
@@ -3862,27 +3927,28 @@
 
         if (pdfjsLib) {
           const pageCounter = { done: 0 };
-          const winDecodes = [];
+          const decodes = [];
           for (let i = 0; i < pdfResults.length; i++) {
             const item = pdfResults[i];
             if (!item || state.printJobToken !== token) return;
             const bytes = await decodeBase64Bytes(item.base64);
             const pdfDoc = await loadPdfDocument(pdfjsLib, bytes);
-            await appendPdfPagesToLivePrint(pdfDoc, item.title, token, pageCounter, printWin, winDecodes);
+            await appendPdfPagesToLivePrint(pdfDoc, item.title, token, pageCounter, decodes);
           }
           if (state.printJobToken !== token) return;
 
-          if (printWin && !printWin.closed) {
-            finalizePrintWindow(printWin, state.printPageMeta, winDecodes);
-            toast('Live Print View ready (' + pageCounter.done + ' page' + (pageCounter.done === 1 ? '' : 's') + ').');
-            return;
-          }
+          applySameTabPrintPageCss(state.printPageMeta);
+          await Promise.all(decodes);
+          if (state.printJobToken !== token) return;
 
+          const setupInfo = state.printPageMeta.length
+            ? ' · ' + formatPaperLabel(state.printPageMeta[0].wIn, state.printPageMeta[0].hIn)
+            : '';
           setLivePrintStatus('', false);
-          $('livePrintSub').textContent = label + ' · ' + pageCounter.done + ' page' + (pageCounter.done === 1 ? '' : 's') + ' ready';
+          $('livePrintSub').textContent = label + setupInfo + ' · ' + pageCounter.done + ' page' + (pageCounter.done === 1 ? '' : 's') + ' ready';
           $('livePrintNowBtn').disabled = false;
-          $('livePrintNewTabBtn').hidden = false;
-          toast('Popup blocked — click “Open in Tab” for exact paper margins, or “Print Now”.');
+          $('livePrintNewTabBtn').hidden = !inIframe;
+          triggerDirectWindowPrint();
           return;
         }
 
@@ -3894,11 +3960,6 @@
           state.printBlobUrls.push(blobUrl);
           state.singlePdfBlobUrl = blobUrl;
 
-          if (printWin && !printWin.closed) {
-            printWin.location.replace(blobUrl);
-            return;
-          }
-
           const iframe = document.createElement('iframe');
           iframe.className = 'live-pdf-fallback';
           iframe.title = 'Live Print Preview';
@@ -3908,7 +3969,7 @@
           $('livePrintSub').textContent = label + ' · Inline live view';
           $('livePrintNewTabBtn').hidden = false;
           $('livePrintNowBtn').disabled = false;
-          toast('Live view ready. Use the viewer print icon or “Open in Tab”.');
+          toast('Live view ready. Use the viewer print icon.');
         } else {
           state.printHtmlMode = true;
           setLivePrintStatus('Rendering HTML print fallback for selected tabs…', true);
@@ -3929,33 +3990,15 @@
           });
           $('livePrintPages').replaceChildren(pFrag);
           $('printStage').replaceChildren(sFrag);
-
-          if (printWin && !printWin.closed) {
-            const stageHtml = $('printStage').innerHTML;
-            printWin.document.open();
-            printWin.document.write(
-              '<!doctype html><html><head><meta charset="utf-8"><title>' + esc(state.name || 'ExactPrint') + '<' + '/title>' +
-              '<style>@page{margin:10mm}body{margin:0;background:#fff}.live-print-html-section{break-after:page;page-break-after:always}.live-print-html-section:last-child{break-after:auto;page-break-after:auto}<' + '/style>' +
-              '<' + '/head><body>' + stageHtml + '<' + '/body><' + '/html>'
-            );
-            printWin.document.close();
-            setTimeout(() => { printWin.focus(); printWin.print(); }, 100);
-            return;
-          }
+          applyHtmlFallbackPageCss(state.tabs.find(t => t.id === targetTabIds[0]) || activeTab());
 
           setLivePrintStatus('', false);
           $('livePrintNowBtn').disabled = false;
-          $('livePrintNewTabBtn').hidden = false;
+          $('livePrintNewTabBtn').hidden = !inIframe;
           triggerDirectWindowPrint();
         }
       } catch (e) {
         if (state.printJobToken !== token) return;
-        if (printWin && !printWin.closed) {
-          const st = printWin.document.getElementById('lpStatusText');
-          const sp = printWin.document.querySelector('.spin');
-          if (sp) sp.style.display = 'none';
-          if (st) st.textContent = 'Could not prepare live print view: ' + e.message;
-        }
         setLivePrintStatus('Could not prepare live print view: ' + e.message, false);
         toast(e.message);
       }
