@@ -1736,14 +1736,6 @@
       @page {
         margin: 0;
       }
-      @page exact-portrait {
-        size: portrait;
-        margin: 0;
-      }
-      @page exact-landscape {
-        size: landscape;
-        margin: 0;
-      }
       html, body {
         margin: 0 !important;
         padding: 0 !important;
@@ -1770,6 +1762,8 @@
       .live-print-sheet {
         display: block !important;
         inline-size: 100% !important;
+        block-size: 99.7vh;
+        max-block-size: 99.7vh;
         overflow: hidden !important;
         margin: 0 !important;
         padding: 0 !important;
@@ -1782,16 +1776,6 @@
       .live-print-sheet:last-child {
         break-after: auto !important;
         page-break-after: auto !important;
-      }
-      .live-print-sheet[data-orient="P"] {
-        page: exact-portrait;
-        block-size: max(99vh, 99vw);
-        max-block-size: max(99vh, 99vw);
-      }
-      .live-print-sheet[data-orient="L"] {
-        page: exact-landscape;
-        block-size: min(99vh, 99vw);
-        max-block-size: min(99vh, 99vw);
       }
       .live-print-sheet img {
         display: block;
@@ -2237,11 +2221,11 @@
     <p class="dialog-desc">Connect this static HTML page (GitHub Pages / Netlify / local) to your Google Apps Script REST API and any Google Doc ID.</p>
     <form id="configForm" method="dialog">
       <label class="fieldlabel" for="cfgApiUrl">REST API Web App URL</label>
-      <input class="field" id="cfgApiUrl" type="url" value="https://script.google.com/macros/s/AKfycbw1uj9Yq2xG4WoFG77PLbrCt0iAMg18k9NPZWY6yHRspsDzsmxbPhgtWWeRbqU5W68V/exec" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off">
+      <input class="field" id="cfgApiUrl" type="url" value="" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off">
       <div class="hint">Deploy Code.gs as Web App (Execute as: Me, Who has access: Anyone) and paste its /exec URL.</div>
 
       <label class="fieldlabel" for="cfgDocId">Google Doc ID or URL</label>
-      <input class="field" id="cfgDocId" value="1Y4Vn7LWjoRvrOzHo3dDKCt_46PpQvAw56QGPhxrjATI" placeholder="1Y4Vn7LW... or full https://docs.google.com/document/d/... URL" autocomplete="off">
+      <input class="field" id="cfgDocId" value="" placeholder="Google Doc ID or full https://docs.google.com/document/d/... URL" autocomplete="off">
       <div class="hint">Leave blank to use the default Doc ID configured in Code.gs.</div>
 
       <div class="fieldlabel" style="margin-block-end:0.375rem">Document Open Mode</div>
@@ -2285,14 +2269,16 @@
     const CONFIG = {
       DEFAULT_API_URL: 'https://script.google.com/macros/s/AKfycbz5abDNO3TSEHl4mt68UWN-USZh3euqZE7Hh7o3GxV5BVw9dc1FVg-sydTTgP4jOmE/exec',
       DEFAULT_DOC_ID: '1B0teo35RMk-AH0MGRXMUwk9SPKy4s8e-WaKOQZCMRWE',
-      DEFAULT_OPEN_MODE: 'copy'
+      DEFAULT_OPEN_MODE: 'copy',
+      LOCK_CONFIG: true
     };
     const STORAGE_KEYS = {
       apiUrl: 'exactprint_api_url_v1',
       docId: 'exactprint_doc_id_v1',
       openMode: 'exactprint_open_mode_v1',
       sig: 'exactprint_cfg_sig_v1',
-      cachedDoc: 'exactprint_cached_doc_v2'
+      cachedDoc: 'exactprint_cached_doc_v2',
+      visitorRecents: 'exactprint_visitor_recents_v1'
     };
     const MAX_CACHED_PREVIEW_FRAMES = 8;
     const MAX_CACHED_EDIT_FRAMES = 1;
@@ -2328,6 +2314,13 @@
     }
 
     function loadInitialConfig() {
+      if (CONFIG.LOCK_CONFIG) {
+        return {
+          apiUrl: CONFIG.DEFAULT_API_URL || readMetaApiUrl(),
+          docId: CONFIG.DEFAULT_DOC_ID,
+          openMode: CONFIG.DEFAULT_OPEN_MODE
+        };
+      }
       const currentSig = CONFIG.DEFAULT_API_URL + '|' + CONFIG.DEFAULT_DOC_ID;
       if (safeStorageGet(STORAGE_KEYS.sig) !== currentSig) {
         safeStorageSet(STORAGE_KEYS.apiUrl, '');
@@ -2380,6 +2373,8 @@
       docMetaCache: new Map(), // key: docId -> doc payload
       activeFrameKey: null,
       frameDebounceTimer: null,
+      loadToken: 0,
+      editDirty: false,
       printJobToken: 0,
       printBlobUrls: [],
       printPageMeta: [],
@@ -2434,7 +2429,7 @@
 
     function call(action, args) {
       return new Promise((resolve, reject) => {
-        const timeoutMs = action === 'exportPdf' ? 60000 : 25000;
+        const timeoutMs = (action === 'exportPdf' || action === 'exportPdfBatch' || action === 'exportHtml') ? 60000 : 25000;
         if (hasAppsScriptHost()) {
           let settled = false;
           const timer = setTimeout(() => {
@@ -2454,7 +2449,13 @@
           return;
         }
         const body = { action };
-        if (action === 'bootstrap') { body.docId = args && args[0] ? args[0] : ''; body.openMode = args && args[1] ? args[1] : 'copy'; }
+        if (action === 'bootstrap') {
+          body.docId = args && args[0] ? args[0] : '';
+          body.openMode = args && args[1] ? args[1] : 'copy';
+          body.clientDocId = args && args[2] != null ? String(args[2]) : '';
+          body.clientRecentIds = args && args[3] != null ? String(args[3]) : '';
+        }
+        else if (action === 'syncRecents') { body.clientRecentIds = args && args[0] != null ? String(args[0]) : ''; }
         else if (action === 'createCopy') { body.docId = args && args[0] ? args[0] : ''; }
         else if (action === 'getDocument') { body.documentId = args[0]; body.tabId = args[1]; }
         else if (action === 'renameCopy') { body.documentId = args[0]; body.name = args[1]; }
@@ -2498,6 +2499,10 @@
           if (action === 'bootstrap') {
             if (body.docId) qs.set('docId', body.docId);
             if (body.openMode) qs.set('openMode', body.openMode);
+            qs.set('clientDocId', body.clientDocId || '');
+            if (body.clientRecentIds) qs.set('clientRecentIds', body.clientRecentIds);
+          } else if (action === 'syncRecents') {
+            qs.set('clientRecentIds', body.clientRecentIds || '');
           }
           const sep = endpoint.includes('?') ? '&' : '?';
           fetch(endpoint + sep + qs.toString(), fetchOpts)
@@ -2769,8 +2774,26 @@
       entry.iframe.remove();
     }
 
+    function invalidateEditCaches(docId, dropPreviewFrames) {
+      for (const tKey of state.textCache.keys()) {
+        if (!docId || tKey.startsWith(docId + '::')) state.textCache.delete(tKey);
+      }
+      for (const pKey of state.pdfCache.keys()) {
+        if (!docId || pKey.startsWith(docId + '::')) state.pdfCache.delete(pKey);
+      }
+      if (dropPreviewFrames) {
+        for (const [fKey, entry] of state.frameCache.entries()) {
+          if (entry.mode === 'preview' && (!docId || fKey.startsWith(docId + '::'))) {
+            disposeFrameEntry(entry);
+            state.frameCache.delete(fKey);
+          }
+        }
+      }
+    }
+
     function clearDocFrameCache(docId) {
       clearTimeout(state.frameDebounceTimer);
+      state.editDirty = false;
       const pool = $('framePool');
       for (const [key, entry] of state.frameCache.entries()) {
         if (!docId || key.startsWith(docId + '::')) {
@@ -2858,6 +2881,10 @@
         return;
       }
 
+      if (CONFIG.LOCK_CONFIG) {
+        setVis($('configOpenBtn'), false);
+        setVis($('emptyConfigBtn'), false);
+      }
       setEmptyState(false);
       const docId = state.id;
       const mode = state.mode;
@@ -2896,6 +2923,10 @@
     }
 
     function loadDoc(id, tabId, forceReload) {
+      if (CONFIG.LOCK_CONFIG) {
+        setVis($('configOpenBtn'), false);
+        setVis($('emptyConfigBtn'), false);
+      }
       setEmptyState(false);
       if (!forceReload && state.docMetaCache.has(id)) {
         const cachedDoc = state.docMetaCache.get(id);
@@ -2906,15 +2937,19 @@
         showFrame(false);
         return;
       }
+      const loadToken = ++state.loadToken;
       setLoader(true, 'Loading document tabs…');
       call('getDocument', [id, tabId]).then(doc => {
+        if (state.loadToken !== loadToken) return;
         state.isNew = false;
+        state.editDirty = false;
         if (forceReload) clearDocFrameCache(doc.id);
         state.docMetaCache.set(doc.id, doc);
         setActiveMeta(doc);
         saveDocSnapshot(doc, state.recent);
         showFrame(forceReload);
       }).catch(err => {
+        if (state.loadToken !== loadToken) return;
         setLoader(false);
         toast(err.message);
         if (state.id === id) {
@@ -3026,8 +3061,15 @@
         state.isNew = false;
         const rec = state.recent.find(x => x.id === state.id);
         if (rec) { rec.name = result.name; rec.url = result.url; }
+        const cachedDoc = state.docMetaCache.get(state.id);
+        if (cachedDoc) {
+          cachedDoc.name = result.name;
+          cachedDoc.url = result.url;
+          saveDocSnapshot(cachedDoc, state.recent);
+        }
         updateMetaUI();
         setRecent(state.recent);
+        saveVisitorState();
         $('renameDialog').close();
         toast('Copy renamed in your Google Drive.');
       }).catch(err => toast(err.message)).finally(() => busy(btn, false));
@@ -3039,11 +3081,12 @@
       setLoader(true, 'Creating personal copy…');
       call('createCopy', [state.masterDocId]).then(copy => {
         clearDocFrameCache(state.id);
-        state.recent.unshift({ id: copy.id, name: copy.name, url: copy.url, lastOpened: new Date().toISOString() });
+        state.recent.unshift({ id: copy.id, name: copy.name, url: copy.url, sourceId: state.masterDocId, lastOpened: new Date().toISOString() });
         setRecent(state.recent);
         state.id = copy.id;
         state.name = copy.name;
         state.url = copy.url;
+        saveVisitorState();
         updateMetaUI();
         loadDoc(copy.id, null, true);
         openRename(copy.defaultName, true);
@@ -3068,6 +3111,7 @@
       state.activeTabId = null;
       state.tabFilter = '';
       $('tabFilter').value = '';
+      saveVisitorState();
       updateMetaUI();
       loadDoc(id, null, false);
     }
@@ -3110,8 +3154,7 @@
       }
       // Switch to preview only if currently in edit mode (never reload an already active preview!)
       if (state.mode !== 'preview') {
-        state.mode = 'preview';
-        showFrame(false);
+        setWorkspaceMode('preview');
       }
       hidePanel($('copyPastePanel'));
       hidePanel($('shortcutsPanel'));
@@ -3407,10 +3450,11 @@
         Math.abs(m.wIn - first.wIn) < 0.05 && Math.abs(m.hIn - first.hIn) < 0.05
       );
       if (uniform) {
+        const safeH = Math.max(1, first.hIn - 0.03).toFixed(3) + 'in';
         dynStyle.textContent =
           '@media print{' +
           '@page{size:' + formatPageSizeCss(first.wIn, first.hIn) + ';margin:0}' +
-          '.live-print-sheet{width:100%!important;height:99.7vh!important;max-height:99.7vh!important}' +
+          '.live-print-sheet{page:auto;width:100%!important;height:' + safeH + '!important;max-height:' + safeH + '!important;block-size:' + safeH + '!important;max-block-size:' + safeH + '!important}' +
           '}';
         return;
       }
@@ -3424,8 +3468,9 @@
         if (!sizeMap.has(key)) {
           const name = 'pg_' + sizeMap.size;
           sizeMap.set(key, name);
+          const safeH = Math.max(1, m.hIn - 0.03).toFixed(3) + 'in';
           pageRules += '@page ' + name + '{size:' + formatPageSizeCss(m.wIn, m.hIn) + ';margin:0}';
-          sheetRules += '.live-print-sheet[data-pg="' + name + '"]{page:' + name + ';width:100%!important;height:' + Math.max(1, m.hIn - 0.03).toFixed(3) + 'in!important;max-height:' + Math.max(1, m.hIn - 0.03).toFixed(3) + 'in!important}';
+          sheetRules += '.live-print-sheet[data-pg="' + name + '"]{page:' + name + ';width:100%!important;height:' + safeH + '!important;max-height:' + safeH + '!important;block-size:' + safeH + '!important;max-block-size:' + safeH + '!important}';
         }
         m.pgName = sizeMap.get(key);
         if (stageNodes[i]) stageNodes[i].setAttribute('data-pg', m.pgName);
@@ -3465,12 +3510,13 @@
         Math.abs(m.wIn - first.wIn) < 0.05 && Math.abs(m.hIn - first.hIn) < 0.05
       );
       if (uniform) {
+        const safeH = Math.max(1, first.hIn - 0.03).toFixed(3) + 'in';
         return '@page{size:' + formatPageSizeCss(first.wIn, first.hIn) + ';margin:0}' +
           '@media print{' +
           'html,body{margin:0!important;padding:0!important;background:#fff!important}' +
           '.bar{display:none!important}' +
           '.sheets{display:block!important;padding:0!important;gap:0!important}' +
-          '.sheet{display:block!important;width:100%!important;height:99.7vh!important;max-height:99.7vh!important;overflow:hidden!important;margin:0!important;padding:0!important;box-shadow:none!important;border-radius:0!important;break-inside:avoid!important;page-break-inside:avoid!important;break-after:page!important;page-break-after:always!important}' +
+          '.sheet{display:block!important;width:100%!important;height:' + safeH + '!important;max-height:' + safeH + '!important;overflow:hidden!important;margin:0!important;padding:0!important;box-shadow:none!important;border-radius:0!important;break-inside:avoid!important;page-break-inside:avoid!important;break-after:page!important;page-break-after:always!important}' +
           '.sheet:last-child{break-after:auto!important;page-break-after:auto!important}' +
           '.sheet img{display:block!important;width:100%!important;height:100%!important;object-fit:contain!important}' +
           '.badge{display:none!important}' +
@@ -3815,7 +3861,7 @@
         const page = await pdfDoc.getPage(p);
         const vp1 = page.getViewport({ scale: 1 });
         const maxSide = Math.max(vp1.width, vp1.height) || 792;
-        const scale = Math.min(1.85, 1900 / maxSide);
+        const scale = Math.min(2.5, 2500 / maxSide);
         const vp = page.getViewport({ scale });
 
         const canvas = document.createElement('canvas');
@@ -3878,6 +3924,10 @@
       if (!state.id) {
         toast('Select a personal copy first.');
         return;
+      }
+      if (state.mode === 'edit' || state.editDirty) {
+        invalidateEditCaches(state.id, true);
+        state.editDirty = false;
       }
       const scope = overrideScope || state.printScope;
       let targetTabIds = [];
@@ -4006,8 +4056,12 @@
 
     function scheduleBackgroundRecentsSync() {
       const run = () => {
-        call('syncRecents', []).then(fresh => {
-          if (Array.isArray(fresh)) setRecent(fresh);
+        const ids = getVisitorRecentIdsParam();
+        call('syncRecents', [ids]).then(fresh => {
+          if (Array.isArray(fresh)) {
+            setRecent(fresh);
+            saveVisitorState();
+          }
         }).catch(() => {});
       };
       if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 3000 });
@@ -4025,6 +4079,10 @@
     }
 
     function openConfigDialog() {
+      if (CONFIG.LOCK_CONFIG) {
+        toast('API & Document settings are locked.');
+        return;
+      }
       $('cfgApiUrl').value = state.apiUrl || '';
       $('cfgDocId').value = state.masterDocId || '';
       setConfigModeUI(state.openMode || 'copy');
@@ -4034,6 +4092,7 @@
 
     function saveConfigAndConnect(e) {
       if (e) e.preventDefault();
+      if (CONFIG.LOCK_CONFIG) return;
       const apiUrl = $('cfgApiUrl').value.trim();
       const docId = extractGoogleDocId($('cfgDocId').value);
       if (!hasAppsScriptHost() && !apiUrl) {
@@ -4064,6 +4123,36 @@
       return [state.apiUrl || '', state.masterDocId || '', state.openMode || 'copy'].join('|');
     }
 
+    function loadVisitorState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.visitorRecents);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || parsed.key !== snapshotKey()) return null;
+        return parsed;
+      } catch (ignored) {
+        return null;
+      }
+    }
+
+    function saveVisitorState() {
+      try {
+        localStorage.setItem(STORAGE_KEYS.visitorRecents, JSON.stringify({
+          key: snapshotKey(),
+          activeId: state.id || '',
+          recents: Array.isArray(state.recent) ? state.recent.slice(0, 20) : []
+        }));
+      } catch (ignored) {}
+    }
+
+    function getVisitorRecentIdsParam() {
+      const visitor = loadVisitorState();
+      const list = (state.recent && state.recent.length)
+        ? state.recent
+        : ((visitor && Array.isArray(visitor.recents)) ? visitor.recents : []);
+      return list.map(x => x && x.id).filter(Boolean).slice(0, 20).join(',');
+    }
+
     function saveDocSnapshot(doc, recent) {
       if (!doc || !doc.id) return;
       try {
@@ -4073,6 +4162,7 @@
           recent: recent || state.recent || [],
           savedAt: Date.now()
         }));
+        saveVisitorState();
       } catch (ignored) {}
     }
 
@@ -4095,6 +4185,10 @@
     }
 
     function start() {
+      if (CONFIG.LOCK_CONFIG) {
+        setVis($('configOpenBtn'), false);
+        setVis($('emptyConfigBtn'), false);
+      }
       setEmptyState(false);
       if (!hasAppsScriptHost() && !String(state.apiUrl || '').trim()) {
         setLoader(false);
@@ -4106,6 +4200,7 @@
 
       // Render cached doc metadata + start loading Google Docs preview iframe at t=0ms in parallel with bootstrap!
       const snap = loadDocSnapshot();
+      const visitor = loadVisitorState();
       let warmedDocId = null;
       if (snap) {
         warmedDocId = snap.doc.id;
@@ -4115,13 +4210,17 @@
         setActiveMeta(snap.doc);
         showFrame(false);
       } else {
-        setLoader(true, 'Connecting to your Drive…');
+        setLoader(true, 'Preparing your personal copy…');
       }
 
-      call('bootstrap', [state.masterDocId, state.openMode]).then(data => {
+      const clientDocId = (visitor && visitor.activeId) || (snap && snap.doc && snap.doc.id) || '';
+      const clientRecentIds = getVisitorRecentIdsParam();
+
+      call('bootstrap', [state.masterDocId, state.openMode, clientDocId, clientRecentIds]).then(data => {
         state.recent = data.recentDocs || [];
         state.isNew = !!data.newCopy;
         setRecent(state.recent);
+        saveVisitorState();
 
         if (data.activeDoc) {
           state.docMetaCache.set(data.activeDoc.id, data.activeDoc);
@@ -4144,6 +4243,7 @@
           state.id = data.activeDocumentId;
           state.name = (doc && doc.name) || '';
           state.url = (doc && doc.url) || '';
+          saveVisitorState();
           updateMetaUI();
           if (data.docError) {
             setLoader(false);
@@ -4184,6 +4284,25 @@
       }
     }
 
+    function setWorkspaceMode(nextMode) {
+      const prevMode = state.mode;
+      state.mode = nextMode;
+      if (nextMode === 'edit') {
+        state.editDirty = true;
+        if (isFindOpen()) closeFind();
+      } else if (prevMode === 'edit' && state.editDirty) {
+        invalidateEditCaches(state.id, true);
+        state.editDirty = false;
+      }
+      updateModeUI();
+      showFrame(prevMode === 'edit' && nextMode === 'preview');
+    }
+
+    function refreshCurrentDocView() {
+      if (state.id) invalidateEditCaches(state.id, false);
+      showFrame(true);
+    }
+
     /* Event Listeners */
     document.querySelectorAll('.mode').forEach(b => {
       b.addEventListener('click', () => {
@@ -4192,10 +4311,7 @@
           else openFind();
           return;
         }
-        state.mode = b.dataset.mode;
-        if (state.mode === 'edit' && isFindOpen()) closeFind();
-        updateModeUI();
-        showFrame(false);
+        setWorkspaceMode(b.dataset.mode);
       });
     });
 
@@ -4293,15 +4409,7 @@
     });
     $('recentSelect').addEventListener('change', e => switchDocument(e.target.value));
     $('openInDocs').addEventListener('click', openDrive);
-    $('refreshFrameBtn').addEventListener('click', () => {
-      if (state.id) {
-        state.textCache.clear();
-        for (const pKey of state.pdfCache.keys()) {
-          if (pKey.startsWith(state.id + '::')) state.pdfCache.delete(pKey);
-        }
-      }
-      showFrame(true);
-    });
+    $('refreshFrameBtn').addEventListener('click', refreshCurrentDocView);
     $('copyPasteOpen').addEventListener('click', () => {
       if (isPopoverOpen($('copyPastePanel'))) hidePanel($('copyPastePanel'));
       else openCopyPaste(false);
@@ -4504,17 +4612,13 @@
         if ((code === 'KeyE' || key === 'e') && state.id) {
           e.preventDefault();
           e.stopPropagation();
-          state.mode = state.mode === 'edit' ? 'preview' : 'edit';
-          if (state.mode === 'edit' && isFindOpen()) closeFind();
-          updateModeUI();
-          showFrame(false);
+          setWorkspaceMode(state.mode === 'edit' ? 'preview' : 'edit');
           return;
         }
         if ((code === 'KeyR' || key === 'r') && state.id) {
           e.preventDefault();
           e.stopPropagation();
-          state.textCache.clear();
-          showFrame(true);
+          refreshCurrentDocView();
           return;
         }
         if (e.key === 'ArrowUp' || code === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); stepTab(-1); return; }
@@ -4543,10 +4647,7 @@
         }
         if ((code === 'KeyE' || key === 'e') && !e.shiftKey && state.id) {
           e.preventDefault();
-          state.mode = state.mode === 'edit' ? 'preview' : 'edit';
-          if (state.mode === 'edit' && isFindOpen()) closeFind();
-          updateModeUI();
-          showFrame(false);
+          setWorkspaceMode(state.mode === 'edit' ? 'preview' : 'edit');
           return;
         }
       }
