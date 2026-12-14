@@ -69,6 +69,7 @@ function replaceAll(documentId, findText, replaceText, scope, tabId) {
 function exportPdf(documentId, tabId, skipTouch) { return exportPdf_(documentId, tabId, skipTouch); }
 function exportPdfBatch(documentId, tabIds) { return exportPdfBatch_(documentId, tabIds); }
 function exportHtml(documentId, tabId) { return exportHtml_(documentId, tabId); }
+function exportHtmlBatch(documentId, tabIds) { return exportHtmlBatch_(documentId, tabIds); }
 function syncRecentDocs(clientRecentIds) { return getRecentDocs_(clientRecentIds); }
 function getTabText(documentId, tabId) { return getTabText_(documentId, tabId); }
 function appendToTab(documentId, tabId, text) { return appendToTab_(documentId, tabId, text); }
@@ -84,6 +85,7 @@ function dispatchApi_(action, input) {
     case 'exportPdf': return exportPdf_(input.documentId, input.tabId, input.skipTouch);
     case 'exportPdfBatch': return exportPdfBatch_(input.documentId, input.tabIds);
     case 'exportHtml': return exportHtml_(input.documentId, input.tabId);
+    case 'exportHtmlBatch': return exportHtmlBatch_(input.documentId, input.tabIds);
     case 'syncRecents': return getRecentDocs_(input.clientRecentIds);
     case 'getTabText': return getTabText_(input.documentId, input.tabId);
     case 'appendToTab': return appendToTab_(input.documentId, input.tabId, input.text);
@@ -838,6 +840,7 @@ function exportPdfBatch_(documentId, tabIds) {
 
 function exportHtml_(documentId, tabId) {
   const file = requireReadableDoc_(documentId);
+  if (!file.isMaster) syncCopyStylesWithMaster_(file.id, tabId ? [tabId] : null);
   const tabQuery = tabId && tabId !== 'all' && tabId !== 'legacy' ? '&tab=' + encodeURIComponent(tabId) : '';
   const url = 'https://docs.google.com/document/d/' + encodeURIComponent(file.id) + '/export?format=html' + tabQuery;
   try {
@@ -851,6 +854,33 @@ function exportHtml_(documentId, tabId) {
     return { html: response.getContentText('UTF-8') };
   } catch (err) {
     throw new Error('Could not export printable HTML. ' + safeMessage_(err));
+  }
+}
+
+function exportHtmlBatch_(documentId, tabIds) {
+  const file = requireReadableDoc_(documentId);
+  const ids = Array.isArray(tabIds) ? tabIds : [];
+  if (!ids.length) return [];
+  if (!file.isMaster) syncCopyStylesWithMaster_(file.id, ids);
+  const token = ScriptApp.getOAuthToken();
+  const requests = ids.map(function(tabId) {
+    const tabQuery = tabId && tabId !== 'all' && tabId !== 'legacy' ? '&tab=' + encodeURIComponent(tabId) : '';
+    return {
+      url: 'https://docs.google.com/document/d/' + encodeURIComponent(file.id) + '/export?format=html' + tabQuery,
+      headers: { Authorization: 'Bearer ' + token },
+      muteHttpExceptions: true,
+      followRedirects: true
+    };
+  });
+  try {
+    const responses = UrlFetchApp.fetchAll(requests);
+    return responses.map(function(response, idx) {
+      const code = response.getResponseCode();
+      if (code < 200 || code >= 300) throw new Error('Google export returned HTTP ' + code + '.');
+      return { tabId: ids[idx], html: response.getContentText('UTF-8') };
+    });
+  } catch (err) {
+    throw new Error('Could not batch export printable HTML. ' + safeMessage_(err));
   }
 }
 
