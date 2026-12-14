@@ -1484,13 +1484,24 @@
         pointer-events: none;
       }
 
+      .live-print-body.pdf-native {
+        padding: 0;
+        overflow: hidden;
+      }
+
+      .live-print-body.pdf-native .live-print-pages {
+        flex: 1;
+        block-size: 100%;
+        min-block-size: 0;
+      }
+
       .live-pdf-fallback {
         inline-size: 100%;
         block-size: 100%;
-        min-block-size: 70dvh;
+        min-block-size: 76dvh;
         border: 0;
         background: #fff;
-        border-radius: var(--radius-md);
+        border-radius: 0;
       }
 
       .live-html-sheet {
@@ -1830,11 +1841,21 @@
         margin: 0 auto;
       }
       .live-print-html-section {
+        box-sizing: border-box;
+        width: 100%;
         padding: 0;
         background: #fff;
         color: #000;
+        overflow-wrap: break-word;
         break-after: page;
         page-break-after: always;
+      }
+      .live-print-html-section table {
+        max-width: 100% !important;
+      }
+      .live-print-html-section img {
+        max-width: 100% !important;
+        height: auto !important;
       }
       .live-print-html-section .live-html-body {
         max-width: none !important;
@@ -2341,6 +2362,7 @@
     const FRAME_LOAD_TIMEOUT_MS = 15000;
     const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
     const PDFJS_WORKER_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    const PDFLIB_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js';
 
     function readMetaApiUrl() {
       const meta = document.querySelector('meta[name="exactprint-api-url"]');
@@ -3609,6 +3631,27 @@
       }
     }
 
+    let pdfLibPromise = null;
+    function ensurePdfLib() {
+      if (window.PDFLib) return Promise.resolve(window.PDFLib);
+      if (pdfLibPromise) return pdfLibPromise;
+      pdfLibPromise = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = PDFLIB_CDN;
+        s.async = true;
+        s.onload = () => {
+          if (window.PDFLib) resolve(window.PDFLib);
+          else reject(new Error('PDF merger unavailable.'));
+        };
+        s.onerror = () => {
+          pdfLibPromise = null;
+          reject(new Error('Failed to load PDF merger.'));
+        };
+        document.head.appendChild(s);
+      });
+      return pdfLibPromise;
+    }
+
     function clearLivePrintStage() {
       state.printJobToken++;
       state.printHtmlMode = false;
@@ -3620,6 +3663,7 @@
       state.singlePdfBlobUrl = null;
       const dynStyle = $('dynamicPrintPageStyle');
       if (dynStyle) dynStyle.textContent = '';
+      $('livePrintBody').classList.remove('pdf-native');
       $('livePrintPages').replaceChildren();
       $('printStage').replaceChildren();
       $('livePrintNowBtn').disabled = true;
@@ -3694,7 +3738,7 @@
         return;
       }
       const ruleMap = new Map();
-      let pageRules = '@page{margin:0.5in}';
+      let pageRules = '@page{size:' + first.sizeCss + ';margin:' + first.marginCss + '}';
       let secRules = '';
       const stageNodes = $('printStage').children;
       for (let i = 0; i < metas.length; i++) {
@@ -3930,7 +3974,9 @@
       }
       const bodyContent = document.createElement('div');
       const bodyCls = parsed.body && parsed.body.className ? String(parsed.body.className) : '';
+      const bodyStyle = parsed.body && parsed.body.getAttribute ? parsed.body.getAttribute('style') : '';
       bodyContent.className = 'live-html-body' + (bodyCls ? ' ' + bodyCls : '');
+      if (bodyStyle) bodyContent.setAttribute('style', bodyStyle);
       bodyContent.innerHTML = parsed.body ? parsed.body.innerHTML : '';
       wrap.appendChild(bodyContent);
       return wrap;
@@ -3983,7 +4029,7 @@
               if (state.printJobToken !== token) return;
               for (let j = 0; j < batchRes.length; j++) {
                 const item = batchRes[j];
-                const entry = { tabId: item.tabId, title: titleFor(item.tabId), html: item.html || '' };
+                const entry = { tabId: item.tabId, title: titleFor(item.tabId), html: item.html || '', style: item.style || null };
                 cacheHtmlEntry(docId + '::' + item.tabId, entry);
                 resultsByTab.set(item.tabId, entry);
               }
@@ -3996,7 +4042,7 @@
                 if (state.printJobToken !== token) return;
                 const res = await call('exportHtml', [docId, tabId]);
                 if (state.printJobToken !== token) return;
-                const entry = { tabId, title: titleFor(tabId), html: (res && res.html) || '' };
+                const entry = { tabId, title: titleFor(tabId), html: (res && res.html) || '', style: (res && res.style) || null };
                 cacheHtmlEntry(docId + '::' + tabId, entry);
                 resultsByTab.set(tabId, entry);
                 fetchedCount++;
@@ -4009,7 +4055,7 @@
           setLivePrintStatus('Loading default print layout…', true);
           const res = await call('exportHtml', [docId, tabId]);
           if (state.printJobToken === token) {
-            const entry = { tabId, title: titleFor(tabId), html: (res && res.html) || '' };
+            const entry = { tabId, title: titleFor(tabId), html: (res && res.html) || '', style: (res && res.style) || null };
             cacheHtmlEntry(docId + '::' + tabId, entry);
             resultsByTab.set(tabId, entry);
           }
@@ -4271,11 +4317,81 @@
 
       $('livePrintTitle').textContent = 'Live Print View — ' + (state.name || 'Document');
       $('livePrintSub').textContent = label;
-      state.printHtmlMode = true;
-      setLivePrintStatus('Loading default print layout…', true);
+      setLivePrintStatus('Loading Exact Layout from Google Docs…', true);
       $('livePrintDialog').showModal();
 
+      const showNativePdfBlob = (pdfBytes, pageCountHint) => {
+        const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+        const blobUrl = URL.createObjectURL(blob);
+        state.printBlobUrls.push(blobUrl);
+        state.singlePdfBlobUrl = blobUrl;
+
+        const iframe = document.createElement('iframe');
+        iframe.className = 'live-pdf-fallback';
+        iframe.title = 'Live Print Preview';
+        iframe.addEventListener('load', () => {
+          if (state.printJobToken !== token || !$('livePrintDialog').open) return;
+          setTimeout(() => {
+            if (state.printJobToken !== token || !$('livePrintDialog').open) return;
+            try {
+              iframe.contentWindow.focus();
+              iframe.contentWindow.print();
+            } catch (ignored) {}
+          }, 220);
+        }, { once: true });
+        iframe.src = blobUrl;
+
+        $('livePrintBody').classList.add('pdf-native');
+        $('livePrintPages').replaceChildren(iframe);
+        setLivePrintStatus('', false);
+        const pgInfo = pageCountHint ? (' · ' + pageCountHint + ' page' + (pageCountHint === 1 ? '' : 's')) : '';
+        $('livePrintSub').textContent = label + pgInfo + ' · Exact native layout';
+        $('livePrintNowBtn').disabled = false;
+        $('livePrintNewTabBtn').hidden = false;
+      };
+
       try {
+        const needMerge = targetTabIds.length > 1;
+        const pdfLibLoad = needMerge ? ensurePdfLib().catch(() => null) : Promise.resolve(null);
+        const pdfResults = await fetchPdfExportList(state.id, targetTabIds, token);
+        if (state.printJobToken !== token) return;
+
+        if (!needMerge && pdfResults.length === 1) {
+          const bytes = await decodeBase64Bytes(pdfResults[0].base64);
+          if (state.printJobToken !== token) return;
+          showNativePdfBlob(bytes);
+          return;
+        }
+
+        const PDFLib = await pdfLibLoad;
+        if (state.printJobToken !== token) return;
+
+        if (PDFLib && pdfResults.length) {
+          setLivePrintStatus('Combining selected tabs into exact PDF…', true);
+          const merged = await PDFLib.PDFDocument.create();
+          for (let i = 0; i < pdfResults.length; i++) {
+            const bytes = await decodeBase64Bytes(pdfResults[i].base64);
+            const srcDoc = await PDFLib.PDFDocument.load(bytes);
+            const copiedPages = await merged.copyPages(srcDoc, srcDoc.getPageIndices());
+            copiedPages.forEach(pg => merged.addPage(pg));
+          }
+          const mergedBytes = await merged.save();
+          if (state.printJobToken !== token) return;
+          showNativePdfBlob(mergedBytes, merged.getPageCount());
+          return;
+        }
+
+        // Fallback if PDFLib CDN fails on multi-tab: try server all-tabs PDF if scope === 'all', else HTML print.
+        if (scope === 'all') {
+          const allRes = await call('exportPdf', [state.id, 'all', false]);
+          if (state.printJobToken !== token) return;
+          const bytes = await decodeBase64Bytes(allRes.base64);
+          if (state.printJobToken !== token) return;
+          showNativePdfBlob(bytes);
+          return;
+        }
+
+        state.printHtmlMode = true;
         const htmlEntries = await fetchHtmlExportList(state.id, targetTabIds, token);
         if (state.printJobToken !== token) return;
 
@@ -4283,11 +4399,15 @@
         const sFrag = document.createDocumentFragment();
         const targetTabObjs = [];
         htmlEntries.forEach(item => {
-          const tObj = state.tabs.find(t => t.id === item.tabId) || activeTab() || {};
+          const baseTab = state.tabs.find(t => t.id === item.tabId) || activeTab() || {};
+          const tObj = item.style ? Object.assign({}, baseTab, item.style) : baseTab;
           targetTabObjs.push(tObj);
           const sec = sanitizeExportHtml(item.html);
           const card = document.createElement('div');
           card.className = 'live-html-sheet';
+          const m = tObj.marginsIn || { top: 0.5, bottom: 0.5, left: 0.5, right: 0.5 };
+          card.style.inlineSize = 'min(' + (Number(tObj.widthIn) || 8.27) + 'in, 100%)';
+          card.style.padding = m.top + 'in ' + m.right + 'in ' + m.bottom + 'in ' + m.left + 'in';
           card.appendChild(sec.cloneNode(true));
           pFrag.appendChild(card);
           sFrag.appendChild(sec);
@@ -4296,12 +4416,7 @@
         $('printStage').replaceChildren(sFrag);
         applyHtmlPrintPageCss(targetTabObjs);
 
-        const firstTab = targetTabObjs[0] || {};
-        const setupInfo = firstTab.widthIn
-          ? ' · ' + formatPaperLabel(firstTab.widthIn, firstTab.heightIn)
-          : '';
         setLivePrintStatus('', false);
-        $('livePrintSub').textContent = label + setupInfo + ' · Ready to print';
         $('livePrintNowBtn').disabled = false;
         $('livePrintNewTabBtn').hidden = !inIframe;
         triggerDirectWindowPrint();

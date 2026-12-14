@@ -541,17 +541,43 @@ function getMasterStyleMap_() {
   const masterDoc = fetchDocMetadata_(MASTER_DOC_ID);
   const master = collectTabStyles_(masterDoc);
   if (master && (master.firstStyle || Object.keys(master.byId || {}).length)) {
-    putCachedJson_(key, master, 60);
+    putCachedJson_(key, master, 15);
   }
   return master;
 }
 
+function getMasterTabStyleMeta_(tabId) {
+  try {
+    const master = getMasterStyleMap_();
+    if (!master) return null;
+    const raw = (tabId && tabId !== 'all' && tabId !== 'legacy' && master.byId && master.byId[tabId])
+      ? master.byId[tabId]
+      : master.firstStyle;
+    return extractStyleMeta_(raw);
+  } catch (ignored) {
+    return null;
+  }
+}
+
+function masterStyleSig_(master) {
+  if (!master) return '';
+  try {
+    return JSON.stringify({ first: master.firstStyle || null, byId: master.byId || {} });
+  } catch (ignored) {
+    return '';
+  }
+}
+
 function syncCopyStylesWithMaster_(copyId, targetTabIds, optCopyDoc) {
   if (!copyId || copyId === MASTER_DOC_ID) return false;
-  if (!optCopyDoc && getCachedJson_('synced_v2_' + copyId)) return false;
   try {
     const master = getMasterStyleMap_();
     if (!master || (!master.firstStyle && !Object.keys(master.byId || {}).length)) return false;
+    const mSig = masterStyleSig_(master);
+    if (!optCopyDoc) {
+      const prevSync = getCachedJson_('synced_v2_' + copyId);
+      if (prevSync && prevSync.sig && prevSync.sig === mSig) return false;
+    }
 
     const copyDoc = optCopyDoc || fetchDocMetadata_(copyId);
     const copy = collectTabStyles_(copyDoc);
@@ -574,12 +600,12 @@ function syncCopyStylesWithMaster_(copyId, targetTabIds, optCopyDoc) {
     }
 
     if (!requests.length) {
-      if (syncAll) putCachedJson_('synced_v2_' + copyId, { ok: true }, 180);
+      if (syncAll) putCachedJson_('synced_v2_' + copyId, { ok: true, sig: mSig }, 120);
       return false;
     }
     Docs.Documents.batchUpdate({ requests: requests }, copyId);
     invalidateDocCache_(copyId);
-    putCachedJson_('synced_v2_' + copyId, { ok: true }, 180);
+    putCachedJson_('synced_v2_' + copyId, { ok: true, sig: mSig }, 120);
     return true;
   } catch (ignored) {
     // Keep print and load resilient if master sync cannot run.
@@ -841,6 +867,7 @@ function exportPdfBatch_(documentId, tabIds) {
 function exportHtml_(documentId, tabId) {
   const file = requireReadableDoc_(documentId);
   if (!file.isMaster) syncCopyStylesWithMaster_(file.id, tabId ? [tabId] : null);
+  const masterMeta = getMasterTabStyleMeta_(tabId);
   const tabQuery = tabId && tabId !== 'all' && tabId !== 'legacy' ? '&tab=' + encodeURIComponent(tabId) : '';
   const url = 'https://docs.google.com/document/d/' + encodeURIComponent(file.id) + '/export?format=html' + tabQuery;
   try {
@@ -851,7 +878,7 @@ function exportHtml_(documentId, tabId) {
     });
     const code = response.getResponseCode();
     if (code < 200 || code >= 300) throw new Error('Google export returned HTTP ' + code + '.');
-    return { html: response.getContentText('UTF-8') };
+    return { html: response.getContentText('UTF-8'), style: masterMeta };
   } catch (err) {
     throw new Error('Could not export printable HTML. ' + safeMessage_(err));
   }
@@ -877,7 +904,7 @@ function exportHtmlBatch_(documentId, tabIds) {
     return responses.map(function(response, idx) {
       const code = response.getResponseCode();
       if (code < 200 || code >= 300) throw new Error('Google export returned HTTP ' + code + '.');
-      return { tabId: ids[idx], html: response.getContentText('UTF-8') };
+      return { tabId: ids[idx], html: response.getContentText('UTF-8'), style: getMasterTabStyleMeta_(ids[idx]) };
     });
   } catch (err) {
     throw new Error('Could not batch export printable HTML. ' + safeMessage_(err));
