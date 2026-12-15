@@ -1,6 +1,6 @@
 Code.gs:
-MASTER_DOC_ID = '1Y4Vn7LWjoRvrOzHo3dDKCt_46PpQvAw56QGPhxrjATI'
+MASTER_DOC_ID = '1B0teo35RMk-AH0MGRXMUwk9SPKy4s8e-WaKOQZCMRWE'
 
 Index.html:
-DEFAULT_API_URL = 'https://script.google.com/macros/s/AKfycbw1uj9Yq2xG4WoFG77PLbrCt0iAMg18k9NPZWY6yHRspsDzsmxbPhgtWWeRbqU5W68V/exec'
-DEFAULT_DOC_ID = '1Y4Vn7LWjoRvrOzHo3dDKCt_46PpQvAw56QGPhxrjATI'
+DEFAULT_API_URL = 'https://script.google.com/macros/s/AKfycbz5abDNO3TSEHl4mt68UWN-USZh3euqZE7Hh7o3GxV5BVw9dc1FVg-sydTTgP4jOmE/exec'
+DEFAULT_DOC_ID = '1B0teo35RMk-AH0MGRXMUwk9SPKy4s8e-WaKOQZCMRWE'

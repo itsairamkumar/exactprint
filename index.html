@@ -2510,7 +2510,7 @@
 
     function call(action, args) {
       return new Promise((resolve, reject) => {
-        const timeoutMs = (action === 'exportPdf' || action === 'exportPdfBatch' || action === 'exportHtml' || action === 'exportHtmlBatch' || action === 'createCopy' || action === 'getDocument' || action === 'bootstrap') ? 90000 : 30000;
+        const timeoutMs = (action === 'exportPdf' || action === 'exportPdfBatch' || action === 'exportHtml' || action === 'exportHtmlBatch' || action === 'createCopy' || action === 'getDocument' || action === 'bootstrap') ? (action === 'exportPdf' ? 180000 : 90000) : 30000;
         if (hasAppsScriptHost()) {
           let settled = false;
           const timer = setTimeout(() => {
@@ -2677,6 +2677,7 @@
       renderTabs();
       updateSelectionUI();
       setRecent(state.recent);
+      schedulePdfWarmup();
     }
 
     function getVisibleTabs() {
@@ -2687,6 +2688,7 @@
     }
 
     function updateSelectionUI() {
+      scheduleSelectionPrefetch();
       const count = state.selectedTabIds.size;
       $('printSelectedSummary').textContent = count ? count + ' tab' + (count === 1 ? '' : 's') + ' selected' : 'Choose multiple tabs';
       $('printPickerCount').textContent = count + ' of ' + state.tabs.length + ' tabs selected';
@@ -2854,6 +2856,7 @@
       setVis($('pdfPreviewToggleBtn'), Boolean(state.id) && state.mode === 'preview');
       $('pdfPreviewToggleBtn').classList.toggle('active', Boolean(state.pdfViewMode));
       $('pdfPreviewToggleBtn').setAttribute('aria-pressed', String(Boolean(state.pdfViewMode)));
+      schedulePdfWarmup();
     }
 
     function buildFrameUrl(docId, tab, mode) {
@@ -2876,11 +2879,15 @@
     }
 
     function invalidateEditCaches(docId, dropPreviewFrames) {
+      schedulePdfWarmup();
       for (const tKey of state.textCache.keys()) {
         if (!docId || tKey.startsWith(docId + '::')) state.textCache.delete(tKey);
       }
       for (const pKey of state.pdfCache.keys()) {
         if (!docId || pKey.startsWith(docId + '::')) state.pdfCache.delete(pKey);
+      }
+      for (const pKey of pdfInflight.keys()) {
+        if (!docId || pKey.startsWith(docId + '::')) pdfInflight.delete(pKey);
       }
       for (const hKey of state.htmlCache.keys()) {
         if (!docId || hKey.startsWith(docId + '::')) state.htmlCache.delete(hKey);
@@ -2898,6 +2905,10 @@
     function clearDocFrameCache(docId) {
       clearTimeout(state.frameDebounceTimer);
       state.editDirty = false;
+      for (const pKey of pdfInflight.keys()) {
+        if (!docId || pKey.startsWith(docId + '::')) pdfInflight.delete(pKey);
+      }
+      schedulePdfWarmup();
       const pool = $('framePool');
       for (const [key, entry] of state.frameCache.entries()) {
         if (!docId || key.startsWith(docId + '::')) {
@@ -3004,10 +3015,8 @@
         const cacheKey = docId + '::' + tab.id;
         let entry = state.pdfCache.get(cacheKey);
         if (!entry) {
-          const res = await call('exportPdf', [docId, tab.id, true]);
+          entry = await requestPdf(docId, tab.id, tab.title || 'Tab');
           if (state.pdfPreviewToken !== token || !state.pdfViewMode || state.mode !== 'preview') return;
-          entry = { tabId: tab.id, title: tab.title || 'Tab', base64: res.base64 };
-          cachePdfEntry(cacheKey, entry);
         }
         const pdfjsLib = await pdfJsLoad;
         if (state.pdfPreviewToken !== token || !state.pdfViewMode || state.mode !== 'preview') return;
@@ -3078,7 +3087,7 @@
 
       if (state.mode === 'preview' && state.pdfViewMode) {
         setActiveFrameVisibility(null);
-        if (forceReload) state.pdfCache.delete(state.id + '::' + t.id);
+        if (forceReload) { state.pdfCache.delete(state.id + '::' + t.id); state.pdfCache.delete(state.id + '::all'); }
         showCanvasPdfPreview(state.id, t);
         return;
       }
@@ -3165,6 +3174,7 @@
       if (state.activeTabId !== id) {
         state.activeTabId = id;
         showFrame(false);
+        schedulePdfWarmup();
       }
       if (state.drawerOpen) closeDrawer();
     }
@@ -3587,6 +3597,9 @@
       }
       setPrintScope(preferredScope || state.printScope);
       $('printDialog').showModal();
+      refreshBeforePrint();
+      dropPdfs(PDF_MAX_AGE_MS);
+      prefetchCurrentTabPdf();
     }
 
     async function decodeBase64Bytes(base64) {
@@ -4080,6 +4093,86 @@
       state.pdfCache.set(key, val);
     }
 
+    const pdfInflight = new Map(); // key -> pending export, so prefetch and print share one request
+
+    function requestPdf(docId, tabId, title) {
+      const key = docId + '::' + tabId;
+      if (state.pdfCache.has(key)) return Promise.resolve(state.pdfCache.get(key));
+      if (pdfInflight.has(key)) return pdfInflight.get(key);
+      const job = call('exportPdf', [docId, tabId, true]).then(res => {
+        const entry = { tabId, title, base64: res.base64, at: Date.now() };
+        // Don't cache if the document was invalidated while this was loading.
+        if (pdfInflight.get(key) === job) cachePdfEntry(key, entry);
+        return entry;
+      }).finally(() => { if (pdfInflight.get(key) === job) pdfInflight.delete(key); });
+      pdfInflight.set(key, job);
+      return job;
+    }
+
+    function prefetchCurrentTabPdf() {
+      const tab = activeTab();
+      if (!state.id || state.printScope !== 'current') return;
+      // Errors are ignored here; Open Live Print will retry and report them.
+      requestPdf(state.id, (tab && tab.id) || 'legacy', (tab && tab.title) || 'Tab').catch(() => {});
+    }
+
+    // Background preparation: build PDFs before the user asks for them.
+    const WARM_MAX_TABS = 1;
+    const PDF_MAX_AGE_MS = 10 * 60 * 1000;
+    let warmTimer = null;
+    let warmRun = 0;
+
+    function schedulePdfWarmup() {
+      const run = ++warmRun; // stops any older warm-up loop
+      clearTimeout(warmTimer);
+      warmTimer = setTimeout(() => warmPdfs(run), 2500);
+    }
+
+    async function warmPdfs(run) {
+      const docId = state.id;
+      const ready = () => run === warmRun && state.id === docId && state.mode !== 'edit' && !document.hidden;
+      if (!docId || isMasterView() || !state.tabs.length || !ready()) return;
+      const current = activeTab();
+      const jobs = [current].concat(state.tabs.filter(t => t !== current).slice(0, WARM_MAX_TABS - 1))
+        .filter(Boolean).map(t => ({ id: t.id, title: t.title || 'Tab' }));
+      if (state.tabs.length > 1) {
+        jobs.splice(1, 0, { id: 'all', title: state.name || 'All Tabs' });
+        ensurePdfLib().catch(() => {});
+      }
+      // One at a time, so background work does not crowd out other users.
+      for (const job of jobs) {
+        if (!ready()) return;
+        try { await requestPdf(docId, job.id, job.title); } catch (ignored) { return; }
+      }
+    }
+
+    function dropPdfs(olderThanMs) {
+      for (const [key, entry] of state.pdfCache.entries()) {
+        if (Date.now() - (entry.at || 0) >= olderThanMs) state.pdfCache.delete(key);
+      }
+    }
+
+    // The document may have been edited in another browser tab while this one was hidden.
+    let hiddenAt = 0;
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) { hiddenAt = Date.now(); return; }
+      if (hiddenAt && Date.now() - hiddenAt > 15000) { dropPdfs(0); pdfInflight.clear(); }
+      schedulePdfWarmup();
+    });
+
+    let selectionPrefetchTimer = null;
+    function scheduleSelectionPrefetch() {
+      clearTimeout(selectionPrefetchTimer);
+      // Wait for ticking to pause. Limited to small selections to protect the Apps Script quota.
+      selectionPrefetchTimer = setTimeout(() => {
+        if (!$('printDialog').open || state.printScope !== 'selected') return;
+        const picked = state.tabs.filter(t => state.selectedTabIds.has(t.id));
+        if (picked.length > 4) return;
+        picked.forEach(t => requestPdf(state.id, t.id, t.title).catch(() => {}));
+        if (picked.length > 1) ensurePdfLib().catch(() => {});
+      }, 700);
+    }
+
     async function fetchPdfExportList(docId, targetTabIds, token) {
       const resultsByTab = new Map();
       const missing = [];
@@ -4107,53 +4200,23 @@
           return tabId === 'all' ? (state.name || 'All Tabs') : ((tObj && tObj.title) || 'Tab');
         };
 
-        if (missing.length > 1) {
+        const fetchOne = async tabId => {
+          if (state.printJobToken !== token) return;
+          const entry = await requestPdf(docId, tabId, titleFor(tabId));
+          if (state.printJobToken !== token) return;
+          resultsByTab.set(tabId, entry);
+          fetchedCount++;
           updateFetchMsg();
-          const chunks = [];
-          for (let i = 0; i < missing.length; i += 2) {
-            chunks.push(missing.slice(i, i + 2));
-          }
-          await fetchBatchWithLimit(chunks, 2, async chunk => {
-            if (state.printJobToken !== token) return;
-            try {
-              const batchRes = await call('exportPdfBatch', [docId, chunk]);
-              if (state.printJobToken !== token) return;
-              for (let j = 0; j < batchRes.length; j++) {
-                const item = batchRes[j];
-                const entry = { tabId: item.tabId, title: titleFor(item.tabId), base64: item.base64 };
-                cachePdfEntry(docId + '::' + item.tabId, entry);
-                resultsByTab.set(item.tabId, entry);
-              }
-              fetchedCount += batchRes.length;
-              updateFetchMsg();
-            } catch (chunkErr) {
-              if (state.printJobToken !== token) return;
-              // Fallback per-tab for oversized chunks or older deployments without exportPdfBatch.
-              for (let k = 0; k < chunk.length; k++) {
-                const tabId = chunk[k];
-                if (state.printJobToken !== token) return;
-                const res = await call('exportPdf', [docId, tabId, true]);
-                if (state.printJobToken !== token) return;
-                const entry = { tabId, title: titleFor(tabId), base64: res.base64 };
-                cachePdfEntry(docId + '::' + tabId, entry);
-                resultsByTab.set(tabId, entry);
-                fetchedCount++;
-                updateFetchMsg();
-              }
-            }
-          });
-        } else {
-          const tabId = missing[0];
-          setLivePrintStatus('Fetching exact PDF layout from Google Docs…', true);
-          const res = await call('exportPdf', [docId, tabId, false]);
-          if (state.printJobToken === token) {
-            const entry = { tabId, title: titleFor(tabId), base64: res.base64 };
-            cachePdfEntry(docId + '::' + tabId, entry);
-            resultsByTab.set(tabId, entry);
-          }
-        }
+        };
+
+        updateFetchMsg();
+        await fetchBatchWithLimit(missing, 3, fetchOne);
       }
 
+      // Never return a partial document.
+      if (state.printJobToken === token && resultsByTab.size < new Set(targetTabIds).size) {
+        throw new Error('Some tabs could not be exported. Please try again.');
+      }
       return targetTabIds.map(id => resultsByTab.get(id)).filter(Boolean);
     }
 
@@ -4276,15 +4339,21 @@
       }
     }
 
+    function refreshBeforePrint() {
+      if (state.mode === 'edit' || state.editDirty) {
+        invalidateEditCaches(state.id, true);
+        state.editDirty = false;
+      }
+    }
+
     async function startLivePrint(overrideScope, overrideIds) {
       if (!state.id) {
         toast('Select a personal copy first.');
         return;
       }
-      if (state.mode === 'edit' || state.editDirty) {
-        invalidateEditCaches(state.id, true);
-        state.editDirty = false;
-      }
+      // The print dialog already refreshed (and started prefetching) if it was just open.
+      if (!$('printDialog').open) refreshBeforePrint();
+      dropPdfs(PDF_MAX_AGE_MS);
       const scope = overrideScope || state.printScope;
       let targetTabIds = [];
       let label = '';
@@ -4351,6 +4420,21 @@
       };
 
       try {
+        // All tabs: try one whole-document export first (one request, no browser-side merge).
+        if (scope === 'all' && targetTabIds.length > 1) {
+          try {
+            const whole = await fetchPdfExportList(state.id, ['all'], token);
+            if (state.printJobToken !== token) return;
+            const bytes = await decodeBase64Bytes(whole[0].base64);
+            if (state.printJobToken !== token) return;
+            showNativePdfBlob(bytes);
+            return;
+          } catch (wholeErr) {
+            if (state.printJobToken !== token) return;
+            console.warn('Whole-document export failed; exporting tab by tab.', wholeErr);
+          }
+        }
+
         const needMerge = targetTabIds.length > 1;
         const pdfLibLoad = needMerge ? ensurePdfLib().catch(() => null) : Promise.resolve(null);
         const pdfResults = await fetchPdfExportList(state.id, targetTabIds, token);
@@ -4429,7 +4513,7 @@
 
     function scheduleBackgroundRecentsSync() {
       const run = () => {
-        const args = hasAppsScriptHost() ? [] : [getVisitorRecentIdsParam()];
+        const args = [getVisitorRecentIdsParam()];
         call('syncRecents', args).then(fresh => {
           if (Array.isArray(fresh)) {
             setRecent(fresh);
@@ -4577,7 +4661,7 @@
       let warmedDocId = null;
       if (snap) {
         warmedDocId = snap.doc.id;
-        state.recent = snap.recent || [];
+        state.recent = (visitor && visitor.recents) || snap.recent || [];
         state.docMetaCache.set(snap.doc.id, snap.doc);
         setRecent(state.recent);
         setActiveMeta(snap.doc);
@@ -4588,9 +4672,7 @@
 
       const clientDocId = (visitor && visitor.activeId) || (snap && snap.doc && snap.doc.id) || '';
       const clientRecentIds = getVisitorRecentIdsParam();
-      const bootstrapArgs = hasAppsScriptHost()
-        ? [state.masterDocId, state.openMode]
-        : [state.masterDocId, state.openMode, clientDocId, clientRecentIds];
+      const bootstrapArgs = [state.masterDocId, state.openMode, clientDocId, clientRecentIds];
 
       call('bootstrap', bootstrapArgs).then(data => {
         if (data && data.userEmail) state.userEmail = data.userEmail;

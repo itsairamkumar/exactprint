@@ -343,7 +343,6 @@ function createCopy_(sourceDocId) {
 
     ensureCopyEditorShare_(copyId);
     putCachedJson_('owned_' + copyId, { id: copyId, name: copyName, url: copyUrl }, 300);
-    putCachedJson_('synced_v2_' + copyId, { ok: true }, 180);
     addRecent_({
       id: copyId,
       name: copyName,
@@ -422,7 +421,7 @@ function putCachedJson_(key, value, ttlSeconds) {
 
 function invalidateDocCache_(id) {
   try {
-    CacheService.getUserCache().removeAll(['owned_' + id, 'tabs_v3_' + id, 'synced_v2_' + id]);
+    CacheService.getUserCache().removeAll(['owned_' + id, 'tabs_v3_' + id, 'synced_v3_' + id]);
   } catch (ignored) {}
 }
 
@@ -541,7 +540,7 @@ function getMasterStyleMap_() {
   const masterDoc = fetchDocMetadata_(MASTER_DOC_ID);
   const master = collectTabStyles_(masterDoc);
   if (master && (master.firstStyle || Object.keys(master.byId || {}).length)) {
-    putCachedJson_(key, master, 15);
+    putCachedJson_(key, master, 300);
   }
   return master;
 }
@@ -568,49 +567,66 @@ function masterStyleSig_(master) {
   }
 }
 
-function syncCopyStylesWithMaster_(copyId, targetTabIds, optCopyDoc) {
+function syncCopyStylesWithMaster_(copyId) {
   if (!copyId || copyId === MASTER_DOC_ID) return false;
   try {
     const master = getMasterStyleMap_();
     if (!master || (!master.firstStyle && !Object.keys(master.byId || {}).length)) return false;
     const mSig = masterStyleSig_(master);
-    if (!optCopyDoc) {
-      const prevSync = getCachedJson_('synced_v2_' + copyId);
-      if (prevSync && prevSync.sig && prevSync.sig === mSig) return false;
-    }
+    const key = 'synced_v3_' + copyId;
+    const prev = getCachedJson_(key);
+    // One cheap Drive call: skip the slow Docs reads if nothing changed since the last sync.
+    const modified = getModifiedTime_(copyId);
+    if (prev && modified && prev.modified === modified && prev.sig === mSig) return false;
 
-    const copyDoc = optCopyDoc || fetchDocMetadata_(copyId);
-    const copy = collectTabStyles_(copyDoc);
-    const ids = Array.isArray(targetTabIds) ? targetTabIds.filter(Boolean) : [];
-    const syncAll = !ids.length || ids.indexOf('all') !== -1;
-
+    const copy = collectTabStyles_(fetchDocMetadata_(copyId));
     const requests = [];
     if (copy.isLegacy) {
-      if (syncAll || ids.indexOf('legacy') !== -1) {
-        const req = buildStyleSyncRequest_(copy.firstStyle, master.firstStyle, null);
-        if (req) requests.push(req);
-      }
+      const req = buildStyleSyncRequest_(copy.firstStyle, master.firstStyle, null);
+      if (req) requests.push(req);
     } else {
+      // Always sync every tab, so later exports of other tabs can skip this work.
       Object.keys(copy.byId).forEach(function(tId) {
-        if (!syncAll && ids.indexOf(tId) === -1) return;
-        const mStyle = master.byId[tId] || master.firstStyle;
-        const req = buildStyleSyncRequest_(copy.byId[tId], mStyle, tId);
+        const req = buildStyleSyncRequest_(copy.byId[tId], master.byId[tId] || master.firstStyle, tId);
         if (req) requests.push(req);
       });
     }
 
-    if (!requests.length) {
-      if (syncAll) putCachedJson_('synced_v2_' + copyId, { ok: true, sig: mSig }, 120);
-      return false;
+    if (requests.length) {
+      Docs.Documents.batchUpdate({ requests: requests }, copyId);
+      invalidateDocCache_(copyId);
     }
-    Docs.Documents.batchUpdate({ requests: requests }, copyId);
-    invalidateDocCache_(copyId);
-    putCachedJson_('synced_v2_' + copyId, { ok: true, sig: mSig }, 120);
-    return true;
-  } catch (ignored) {
+    putCachedJson_(key, { sig: mSig, modified: requests.length ? getModifiedTime_(copyId) : modified }, 21600);
+    return requests.length > 0;
+  } catch (err) {
     // Keep print and load resilient if master sync cannot run.
+    console.warn('Style sync skipped: ' + safeMessage_(err));
     return false;
   }
+}
+
+function getModifiedTime_(fileId) {
+  try {
+    return Drive.Files.get(fileId, { fields: 'modifiedTime' }).modifiedTime || '';
+  } catch (ignored) {
+    return '';
+  }
+}
+
+/** Export fetch that retries briefly when Google is rate limiting or has a transient error. */
+function fetchExport_(url) {
+  let response;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) Utilities.sleep(1500 * attempt);
+    response = UrlFetchApp.fetch(url, {
+      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+      muteHttpExceptions: true,
+      followRedirects: true
+    });
+    const code = response.getResponseCode();
+    if (code !== 429 && code < 500) break;
+  }
+  return response;
 }
 
 function flattenTab_(tab, result, depth) {
@@ -809,16 +825,15 @@ function appendToTab_(documentId, tabId, text) {
 }
 
 function exportPdf_(documentId, tabId) {
+  const started = Date.now();
   const file = requireReadableDoc_(documentId);
-  if (!file.isMaster) syncCopyStylesWithMaster_(file.id, tabId ? [tabId] : null);
+  if (!file.isMaster) syncCopyStylesWithMaster_(file.id);
+  const synced = Date.now();
   const tabQuery = tabId && tabId !== 'all' && tabId !== 'legacy' ? '&tab=' + encodeURIComponent(tabId) : '';
   const url = 'https://docs.google.com/document/d/' + encodeURIComponent(file.id) + '/export?format=pdf' + tabQuery;
   try {
-    const response = UrlFetchApp.fetch(url, {
-      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
-      muteHttpExceptions: true,
-      followRedirects: true
-    });
+    const response = fetchExport_(url);
+    console.log('exportPdf tab=' + tabId + ' prepareMs=' + (synced - started) + ' exportMs=' + (Date.now() - synced));
     const code = response.getResponseCode();
     if (code < 200 || code >= 300) throw new Error('Google export returned HTTP ' + code + '.');
     const blob = response.getBlob();
